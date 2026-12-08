@@ -13,7 +13,7 @@ Last probed: 2026-12-08.
 |---|---|---|---|
 | `opencode --version` → 2.4.5 (local probe) | CLI (`asep doctor`, install) | live (probe) | `tests/test_cli.py::test_doctor_opencode_shape` |
 | MCP stdio, SDK `mcp==2.3.0` | `context`, `recover` tools | fixture-verified | `tests/test_mcp.py` (real SDK client: initialize/list/call) |
-| V2 `ctx.tool.hook("execute.after")` | tool-result replacement (bridge) | fixture-verified; enabled only with plugin option `enabled: true` | `tests/test_opencode_bridge.py` (bun harness: transform, timeout fallback, disabled registers nothing) |
+| V2 `ctx.tool.hook("execute.after")` | tool-result replacement (bridge) | **live verified (scoped)**: shell/bash tool results in pytest format, with `enabled` + `snapshotOriginal`; disabled otherwise | `tests/test_opencode_bridge.py` (bun fixture) + 2026-12-08 live runs below |
 | V2 plugin load in OpenCode 2.4.5 | bridge `setup(ctx)` | live load (no model call) | isolated `opencode --standalone debug agents` in a temp workspace (isolated HOME): log `loading plugin id=.../.opencode/plugins/asep entrypoint=.../index.ts`, no error, default and `enabled: true` config |
 | V2 `ctx.session.hook("context")` | checkpoint context addition | fixture-verified; live transform unverified | bridge fixture; no model call authorized |
 | V1 `tool.execute.after` | tool-result replacement (bridge `server()`) | documented; code shipped, untested live (no V1 runtime here) | `bridges/opencode/index.ts` |
@@ -22,6 +22,17 @@ Notes: automatic transformation is off unless the plugin option
 `enabled` is exactly `true` and (for replacement) `snapshotOriginal` is
 authorized, so the original remains recoverable. Duplicate registration
 (auto-discovered + configured) is harmless: the Python filter is idempotent.
+
+Live evidence (2026-12-08, isolated temp workspace, `opencode --standalone
+run --archived --auto -m opencode/tinsel-alpha-free`): the model executed
+`pytest -v` (5,755-byte output, 1 failed/60 passed); the tool result it
+received began `asep-filtered: tool=shell format=pytest … omitted_lines=78`
+with all failure evidence retained, and the model quoted that line verbatim.
+The original was snapshot-retained and `asep recover blob:…` returned the
+exact original bytes. A matched n=1 pilot pair (native 11,789 vs +ASEP
+11,896 provider-reported tokens) showed no demonstrable reduction —
+inconclusive, see `benchmarks/pilot-live-n1.json`; this verifies transform
+correctness, not token savings (AC-14 stays experimental/off).
 
 ## Claude Code
 
@@ -49,7 +60,7 @@ Explicit MCP/CLI tools are the supported filtering path for Codex.
 
 | Version evidence | Surface / operation | State | Evidence |
 |---|---|---|---|
-| binary absent in this environment | CLI / MCP baseline | documented; live BLOCKED | generic CLI/MCP tests |
+| `agy --version` → 1.5.26 (`~/.local/bin/agy`, doctor probe live) | CLI / MCP baseline | version live; hook execution BLOCKED (needs an authorized agy model session) | `asep doctor --harness antigravity` |
 | Hooks docs checked 2026-12-08 | `PostToolUse` output `{}` only | replacement **unsupported** — ASEP observes only | `tests/test_hooks.py::test_antigravity_session_start_inject_and_post_observe` |
 | Hooks docs checked 2026-12-08 | `SessionStart` → `injectSteps` | fixture-verified | same test |
 
