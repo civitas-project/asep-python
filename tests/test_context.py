@@ -66,7 +66,7 @@ def test_small_file_bypass_returns_full_original(tmp_path) -> None:
 
 def test_budget_partial_is_explicit_never_silent_truncation(tmp_path) -> None:
     svc = AsepService(make_ws(tmp_path))
-    bundle = svc.build_context(anchors=("allocate", "helper", "Store"), budget_tokens=30)
+    bundle = svc.build_context(anchors=("allocate", "helper", "Store"), budget_tokens=60)
     assert bundle.sufficiency is Sufficiency.PARTIAL
     assert bundle.omitted
     # admitted items are complete excerpts, never cut mid-item

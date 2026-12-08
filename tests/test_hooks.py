@@ -97,7 +97,9 @@ def test_codex_session_start_additional_context(tmp_path) -> None:
     assert "fix allocate" in result["hookSpecificOutput"]["additionalContext"]
 
 
-def test_antigravity_session_start_inject_and_post_observe(tmp_path) -> None:
+def test_antigravity_observe_only_no_system_injection(tmp_path) -> None:
+    # A08: Antigravity's only injection surface is a system channel, so
+    # restored checkpoint data is never injected there.
     svc = make_service(tmp_path)
     save_checkpoint(svc)
     payload = {
@@ -106,8 +108,7 @@ def test_antigravity_session_start_inject_and_post_observe(tmp_path) -> None:
         "workspacePaths": [str(svc.root)],
     }
     result = handle_antigravity("SessionStart", payload, svc)
-    steps = result["injectSteps"]
-    assert "fix allocate" in steps[0]["systemMessage"]["systemMessage"]
+    assert result == {}
     post = handle_antigravity(
         "PostToolUse", {"cwd": str(svc.root), "toolCall": {"name": "run_command"}}, svc
     )

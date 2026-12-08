@@ -15,7 +15,7 @@ Last probed: 2026-12-08.
 | MCP stdio, SDK `mcp==2.3.0` | `context`, `recover` tools | fixture-verified | `tests/test_mcp.py` (real SDK client: initialize/list/call) |
 | V2 `ctx.tool.hook("execute.after")` | tool-result replacement (bridge) | **live verified (scoped)**: shell/bash tool results in pytest format, with `enabled` + `snapshotOriginal`; disabled otherwise | `tests/test_opencode_bridge.py` (bun fixture) + 2026-12-08 live runs below |
 | V2 plugin load in OpenCode 2.4.5 | bridge `setup(ctx)` | live load (no model call) | isolated `opencode --standalone debug agents` in a temp workspace (isolated HOME): log `loading plugin id=.../.opencode/plugins/asep entrypoint=.../index.ts`, no error, default and `enabled: true` config |
-| V2 `ctx.session.hook("context")` | checkpoint context addition | fixture-verified; live transform unverified | bridge fixture; no model call authorized |
+| V2 `ctx.session.hook("context")` | checkpoint context addition | **disabled (A08)**: surface writes only the system channel (`event.system`); restored data must not acquire system authority (ARCH §3) | `tests/test_stabilization.py::test_a08_*`; bridge registers no session hook |
 | V1 `tool.execute.after` | tool-result replacement (bridge `server()`) | documented; code shipped, untested live (no V1 runtime here) | `bridges/opencode/index.ts` |
 
 Notes: automatic transformation is off unless the plugin option
@@ -61,7 +61,7 @@ Explicit MCP/CLI tools are the supported filtering path for Codex.
 | Version evidence | Surface / operation | State | Evidence |
 |---|---|---|---|
 | `agy --version` → 1.5.26 (`~/.local/bin/agy`, doctor probe live) | CLI / MCP baseline | version live; hook execution BLOCKED (needs an authorized agy model session) | `asep doctor --harness antigravity` |
-| Hooks docs checked 2026-12-08 | `PostToolUse` output `{}` only | replacement **unsupported** — ASEP observes only | `tests/test_hooks.py::test_antigravity_session_start_inject_and_post_observe` |
-| Hooks docs checked 2026-12-08 | `SessionStart` → `injectSteps` | fixture-verified | same test |
+| Hooks docs checked 2026-12-08 | `PostToolUse` output `{}` only | replacement **unsupported** — ASEP observes only | `tests/test_hooks.py::test_antigravity_observe_only_no_system_injection` |
+| Hooks docs checked 2026-12-08 | `SessionStart` → `injectSteps` (systemMessage) | **unsupported (A08)**: only documented surface is a system channel; automatic injection disabled | `tests/test_stabilization.py::test_a08_antigravity_no_system_channel_injection` |
 
 Config location (workspace): `.agents/hooks.json`.

@@ -49,23 +49,57 @@ def _pos(offsets: list[int], lineno: int, col: int) -> int:
     return offsets[lineno - 1] + col
 
 
-def _signature_end_line(lines: list[str], start_line: int) -> int:
-    depth = 0
-    seen_open = False
-    for index in range(start_line - 1, len(lines)):
-        line = lines[index]
-        # strip strings/comments crudely: signatures rarely need precision here
-        for ch in line:
-            if ch in "([{":
-                depth += 1
-                seen_open = True
-            elif ch in ")]}":
-                depth -= 1
-        if seen_open and depth <= 0 and line.rstrip().endswith(":"):
-            return index + 1
-        if not seen_open and line.rstrip().endswith(":"):
-            return index + 1
-    return start_line
+def expected_parser_version(relpath: str, encoding: str) -> str:
+    """Parser version a fresh parse of this file would record (IDX-1)."""
+    if PurePosixPath(relpath).suffix.lower() == ".py" and encoding == "utf-8":
+        return PARSER_VERSION
+    return "lexical-1"
+
+
+def _signature_end_line(text: str, lines: list[str], start_line: int) -> int:
+    """Line of the header colon, via tokenize (strings/comments respected).
+
+    The previous bracket-counting heuristic miscounted brackets inside
+    string literals and comments, truncating multiline signatures (IDX-4).
+    Falls back to the heuristic only if tokenization fails.
+    """
+    import io
+    import tokenize
+
+    try:
+        depth = 0
+        seen_def = False
+        for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+            if tok.start[0] < start_line:
+                continue
+            if not seen_def:
+                if tok.type == tokenize.NAME and tok.string in ("def", "class", "async"):
+                    seen_def = True
+                continue
+            if tok.type == tokenize.OP:
+                if tok.string in "([{":
+                    depth += 1
+                elif tok.string in ")]}":
+                    depth -= 1
+                elif tok.string == ":" and depth == 0:
+                    return tok.end[0]
+        return start_line
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        depth = 0
+        seen_open = False
+        for index in range(start_line - 1, len(lines)):
+            line = lines[index]
+            for ch in line:
+                if ch in "([{":
+                    depth += 1
+                    seen_open = True
+                elif ch in ")]}":
+                    depth -= 1
+            if seen_open and depth <= 0 and line.rstrip().endswith(":"):
+                return index + 1
+            if not seen_open and line.rstrip().endswith(":"):
+                return index + 1
+        return start_line
 
 
 def parse_python(*, relpath: str, ref_id: str, version_digest: str, data: bytes) -> ParseResult:
@@ -108,7 +142,7 @@ def parse_python(*, relpath: str, ref_id: str, version_digest: str, data: bytes)
             line_start=node.lineno,
             line_end=end_line,
         )
-        sig_end_line = _signature_end_line(lines, node.lineno)
+        sig_end_line = _signature_end_line(text, lines, node.lineno)
         sig_end = offsets[sig_end_line] - 1 if sig_end_line < len(offsets) else len(data)
         if sig_end_line == end_line:
             sig_end = end

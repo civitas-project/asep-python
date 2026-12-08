@@ -20,8 +20,12 @@ asep = "asep.cli:main"
 [dependency-groups]
 dev = [
     "hypothesis>=6.100",
+    "mutmut>=3.10.0",
     "mypy>=1.11",
+    "pip-audit>=2.10.1",
+    "pyperf>=2.11.0",
     "pytest>=8.0",
+    "pytest-cov>=7.1.0",
     "ruff>=0.6",
 ]
 
@@ -49,3 +53,29 @@ filterwarnings = ["error::DeprecationWarning"]
 [tool.mypy]
 strict = true
 python_version = "3.12"
+
+[tool.mutmut]
+# Targeted only (directive Phase 3): authorization, sufficiency/budget
+# admission, and evidence-filter gates in the pure core. Not exhaustive.
+source_paths = ["src"]
+only_mutate = [
+    "src/asep/core/information.py",
+    "src/asep/core/context.py",
+    "src/asep/core/optimization.py",
+]
+pytest_add_cli_args_test_selection = [
+    "tests/test_core_information.py",
+    "tests/test_core_context.py",
+    "tests/test_core_optimization.py",
+    "tests/test_stabilization.py",
+    "tests/test_information_branches.py",
+]
+also_copy = ["benchmarks", "bridges"]
+
+[tool.coverage.run]
+source = ["asep"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true

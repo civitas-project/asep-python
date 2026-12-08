@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 from dataclasses import dataclass, field
@@ -40,12 +41,12 @@ CAPABILITIES: dict[str, list[dict[str, str]]] = {
         {
             "operation": "before_compaction",
             "surface": "v2-session-hook-context",
-            "state": "fixture-verified",
+            "state": "disabled",
         },
         {
             "operation": "add_context",
             "surface": "v2-session-hook-context",
-            "state": "fixture-verified",
+            "state": "disabled",
         },
     ],
     "claude-code": [
@@ -81,7 +82,7 @@ CAPABILITIES: dict[str, list[dict[str, str]]] = {
         {
             "operation": "add_context",
             "surface": "SessionStart(injectSteps)",
-            "state": "fixture-verified",
+            "state": "unsupported",
         },
     ],
 }
@@ -126,38 +127,119 @@ def _assert_no_symlink(workspace: Path, target: Path) -> None:
         probe = probe.parent
 
 
+def _open_parent_dirs(workspace: Path, parts: list[str], *, create: bool) -> int:
+    """Dirfd for parts[:-1] under workspace, O_NOFOLLOW per component."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_DIRECTORY", 0)
+    fd = os.open(workspace, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        for part in parts[:-1]:
+            try:
+                next_fd = os.open(part, flags, dir_fd=fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                os.mkdir(part, 0o755, dir_fd=fd)
+                next_fd = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _contained_write(workspace: Path, rel: str, data: bytes, *, mode: int = 0o644) -> None:
+    """Write rel under workspace without following any symlink component."""
+    parts = [p for p in rel.split("/") if p not in ("", ".")]
+    if not parts or ".." in parts:
+        raise InstallConflictError(f"unsafe install path: {rel}")
+    try:
+        parent_fd = _open_parent_dirs(workspace, parts, create=True)
+        try:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(parts[-1], flags, mode, dir_fd=parent_fd)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+        finally:
+            os.close(parent_fd)
+    except OSError as exc:
+        raise InstallConflictError(f"contained write refused for {rel}: {exc}") from exc
+
+
+def _contained_read(workspace: Path, rel: str) -> bytes | None:
+    parts = [p for p in rel.split("/") if p not in ("", ".")]
+    if not parts or ".." in parts:
+        return None
+    try:
+        parent_fd = _open_parent_dirs(workspace, parts, create=False)
+        try:
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(parts[-1], flags, dir_fd=parent_fd)
+            with os.fdopen(fd, "rb") as handle:
+                return handle.read()
+        finally:
+            os.close(parent_fd)
+    except OSError:
+        return None
+
+
+def _contained_unlink(workspace: Path, rel: str) -> None:
+    parts = [p for p in rel.split("/") if p not in ("", ".")]
+    if not parts or ".." in parts:
+        raise InstallConflictError(f"unsafe install path: {rel}")
+    try:
+        parent_fd = _open_parent_dirs(workspace, parts, create=False)
+        try:
+            os.unlink(parts[-1], dir_fd=parent_fd)
+        finally:
+            os.close(parent_fd)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise InstallConflictError(f"contained unlink refused for {rel}: {exc}") from exc
+
+
 def _manifest_path(workspace: Path, harness: str) -> Path:
     return workspace / ".asep" / f"install-manifest-{harness}.json"
 
 
 def _load_manifest(workspace: Path, harness: str) -> dict[str, Any] | None:
     path = _manifest_path(workspace, harness)
-    if not path.exists():
+    raw = _contained_read(workspace, path.relative_to(workspace).as_posix())
+    if raw is None:
         return None
-    return json.loads(path.read_text(encoding="utf-8"))
+    try:
+        data: Any = json.loads(raw.decode("utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def _save_manifest(workspace: Path, harness: str, manifest: dict[str, Any]) -> Path:
     path = _manifest_path(workspace, harness)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    rel = path.relative_to(workspace).as_posix()
+    _contained_write(
+        workspace,
+        rel,
+        (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+        mode=0o600,
+    )
     return path
 
 
 def _backup(workspace: Path, harness: str, target: Path) -> str | None:
-    if not target.exists():
+    if not target.exists() or target.is_symlink():
         return None
-    data = target.read_bytes()
-    backup_dir = workspace / ".asep" / "backups"
-    _assert_no_symlink(workspace, backup_dir)
-    backup_dir.mkdir(parents=True, exist_ok=True)
+    rel_target = target.relative_to(workspace).as_posix()
+    data = _contained_read(workspace, rel_target)
+    if data is None:
+        return None
     name = f"{harness}-{target.name}.{_sha(data)[:8]}.bak"
-    dest = backup_dir / name
-    _assert_no_symlink(workspace, dest)
-    if not dest.exists():
-        dest.write_bytes(data)
-        dest.chmod(0o600)
-    return dest.relative_to(workspace).as_posix()
+    dest_rel = f".asep/backups/{name}"
+    _assert_no_symlink(workspace, workspace / ".asep" / "backups")
+    if _contained_read(workspace, dest_rel) is None:
+        _contained_write(workspace, dest_rel, data, mode=0o600)
+    return dest_rel
 
 
 def _bridge_source() -> bytes:
@@ -193,7 +275,10 @@ def _install_opencode(workspace: Path, *, dry_run: bool, force: bool) -> Install
         harness="opencode", action="dry-run" if dry_run else "install", dry_run=dry_run
     )
     if dest.exists():
-        current = dest.read_bytes()
+        current = _contained_read(workspace, rel)
+        if current is None:
+            result.conflicts.append(f"refusing to read through symlinked path: {rel}")
+            return result
         if current == bridge:
             result.changed = []
             manifest_rel = _manifest_path(workspace, "opencode").relative_to(workspace).as_posix()
@@ -219,11 +304,10 @@ def _install_opencode(workspace: Path, *, dry_run: bool, force: bool) -> Install
     try:
         _assert_no_symlink(workspace, dest)
         backup = _backup(workspace, "opencode", dest) if dest.exists() else None
+        _contained_write(workspace, rel, bridge)
     except InstallConflictError as exc:
         result.conflicts.append(str(exc))
         return result
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_bytes(bridge)
     new_manifest = {
         "version": 1,
         "harness": "opencode",
@@ -247,19 +331,26 @@ def _uninstall_opencode(workspace: Path, *, dry_run: bool) -> InstallResult:
         return result
     owned = {e.get("path"): e for e in manifest.get("owned_files", [])}
     if dest.exists():
+        current = _contained_read(workspace, rel)
         entry = owned.get(rel)
-        if entry is None or entry.get("sha256") != _sha(dest.read_bytes()):
+        if current is None or entry is None or entry.get("sha256") != _sha(current):
             result.conflicts.append(f"owned file changed by user; refusing to remove: {rel}")
             return result
         result.changed = [rel]
     if dry_run:
         return result
-    if dest.exists():
-        dest.unlink()
+    try:
+        if dest.exists():
+            _contained_unlink(workspace, rel)
+    except InstallConflictError as exc:
+        result.conflicts.append(str(exc))
+        return result
     plugin_dir = dest.parent
-    if plugin_dir.exists() and not any(plugin_dir.iterdir()):
+    if plugin_dir.exists() and not plugin_dir.is_symlink() and not any(plugin_dir.iterdir()):
         plugin_dir.rmdir()
-    _manifest_path(workspace, "opencode").unlink(missing_ok=True)
+    _contained_unlink(
+        workspace, _manifest_path(workspace, "opencode").relative_to(workspace).as_posix()
+    )
     result.manifest = None
     return result
 
@@ -353,8 +444,12 @@ def _install_json(workspace: Path, harness: str, *, dry_run: bool, force: bool) 
     existed = target.exists()
     config: dict[str, Any] = {}
     if existed:
+        raw = _contained_read(workspace, rel)
+        if raw is None:
+            result.conflicts.append(f"refusing to read through symlinked path: {rel}")
+            return result
         try:
-            config = json.loads(target.read_text(encoding="utf-8"))
+            config = json.loads(raw.decode("utf-8"))
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             result.conflicts.append(f"invalid JSON in {rel} ({exc}); refusing to modify")
             return result
@@ -431,18 +526,18 @@ def _install_json(workspace: Path, harness: str, *, dry_run: bool, force: bool) 
     try:
         _assert_no_symlink(workspace, target)
         backup = _backup(workspace, harness, target) if existed else None
+        payload = (json.dumps(config, indent=2) + "\n").encode("utf-8")
+        _contained_write(workspace, rel, payload)
     except InstallConflictError as exc:
         result.conflicts.append(str(exc))
         return result
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
     manifest = {
         "version": 1,
         "harness": harness,
         "modified_files": [
             {
                 "path": rel,
-                "sha256_after": _sha(target.read_bytes()),
+                "sha256_after": _sha(payload),
                 "backup": backup,
                 "created": not existed,
                 "owned_entry": entry,
@@ -508,8 +603,12 @@ def _uninstall_json(workspace: Path, harness: str, *, dry_run: bool) -> InstallR
         rel = record["path"]
         if not target.exists():
             continue
+        raw = _contained_read(workspace, rel)
+        if raw is None:
+            result.conflicts.append(f"refusing to read through symlinked path: {rel}")
+            continue
         try:
-            config = json.loads(target.read_text(encoding="utf-8"))
+            config = json.loads(raw.decode("utf-8"))
         except (json.JSONDecodeError, UnicodeDecodeError):
             result.conflicts.append(f"cannot parse {rel}; leaving it untouched")
             continue
@@ -534,12 +633,20 @@ def _uninstall_json(workspace: Path, harness: str, *, dry_run: bool) -> InstallR
             if not hooks:
                 config.pop("hooks", None)
         only_residue = set(config) <= {"description", "hooks"} and not config.get("hooks")
-        if record.get("created") and (not config or only_residue):
-            target.unlink()
-        else:
-            target.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+        try:
+            if record.get("created") and (not config or only_residue):
+                _contained_unlink(workspace, rel)
+            else:
+                _contained_write(
+                    workspace,
+                    rel,
+                    (json.dumps(config, indent=2) + "\n").encode("utf-8"),
+                )
+        except InstallConflictError as exc:
+            result.conflicts.append(str(exc))
     if not dry_run and not result.conflicts:
-        _manifest_path(workspace, harness).unlink(missing_ok=True)
+        mrel = _manifest_path(workspace, harness).relative_to(workspace).as_posix()
+        _contained_unlink(workspace, mrel)
     return result
 
 

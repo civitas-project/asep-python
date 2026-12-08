@@ -140,13 +140,13 @@ def test_git_status_entries_preserved() -> None:
             "?? src/new.py",
             "D  src/old.py",
         ]
-        + [f" M src/generated_{i:03d}.py" for i in range(300)]
+        + [f" M src/generated_{i:03d}.py" for i in range(600)]
     )
     result = transform_tool_output(evidence(output, exit_code=0), recoverable=True)
     assert result.action == "transform"
     assert result.format == "git"
     assert "src/new.py" in result.output
-    assert "src/generated_299.py" in result.output
+    assert "src/generated_599.py" in result.output
 
 
 def test_missing_status_unknown_format_passes() -> None:

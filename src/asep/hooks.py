@@ -8,8 +8,9 @@ or stop execution to simulate filtering:
 - Codex `PostToolUse` has no replacement field (`updatedMCPToolOutput` /
   `suppressOutput` are parsed but unsupported), so ASEP only observes there;
   filtering remains available through explicit MCP/CLI tools.
-- Antigravity `PostToolUse` returns `{}` only, so ASEP only observes there;
-  context is added via `SessionStart` `injectSteps`.
+- Antigravity `PostToolUse` returns `{}` only, so ASEP only observes there.
+  Its `SessionStart` injection surface is a system channel, so restored
+  checkpoint data is never injected there either (A08).
 
 All handlers fail open to the native result on any internal problem except
 authorization denial, which simply yields no ASEP action.
@@ -82,9 +83,8 @@ def handle_claude(
         text = _text_from_response(response)
         if not text:
             return {}
-        tool_input = (
-            payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
-        )
+        raw_input = payload.get("tool_input")
+        tool_input: dict[str, Any] = raw_input if isinstance(raw_input, dict) else {}
         result = svc.filter_tool_output(
             {
                 "tool": str(payload.get("tool_name") or "bash"),
@@ -133,13 +133,11 @@ def handle_antigravity(
     payload: dict[str, Any],
     service: AsepService | None = None,
 ) -> dict[str, Any]:
-    svc = _service_for(payload, service)
-    if event == "SessionStart" and svc is not None:
-        text = svc.checkpoint_text()
-        if not text:
-            return {}
-        return {"injectSteps": [{"systemMessage": {"systemMessage": text}}]}
-    # PostToolUse output contract is {} only (checked 2026-12-08): observe.
+    # A08: Antigravity SessionStart injection rides the systemMessage channel.
+    # Restored checkpoint content is untrusted data and must not acquire
+    # system authority (ARCH §3); no documented data-context surface exists
+    # here, so automatic injection is disabled. PostToolUse is {} only.
+    _ = _service_for(payload, service)
     return {}
 
 

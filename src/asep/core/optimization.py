@@ -14,6 +14,37 @@ from dataclasses import dataclass
 MARKER = "asep-filtered:"
 BYPASS_MAX_BYTES = 1024
 
+# The application layer appends this line to every transformed result; its
+# estimated cost is reserved in the net-benefit check so a transformation
+# never increases estimated tokens once the wrapper is included (A12).
+RECOVERY_WRAPPER_TEMPLATE = (
+    "\nOriginal authorized output: ref=blob:{digest}; retained version={digest}\n"
+)
+
+
+def recovery_wrapper_line(digest: str) -> str:
+    return RECOVERY_WRAPPER_TEMPLATE.format(digest=digest)
+
+
+def _estimate_tokens(text: str) -> int:
+    return (len(text.encode("utf-8")) + 3) // 4
+
+
+RECOVERY_WRAPPER_TOKENS = _estimate_tokens(RECOVERY_WRAPPER_TEMPLATE.format(digest="0" * 64))
+
+_COMMAND_PATTERNS = {
+    "pytest": re.compile(r"\bpytest\b|\bpy\.test\b"),
+    "compiler": re.compile(
+        r"\b(gcc|g\+\+|cc|c\+\+|clang|clang\+\+|rustc|cargo|javac|tsc|dotnet)\b"
+        r"|\bgo build\b|\bmvn\b|\bgradle\b"
+    ),
+    "git": re.compile(r"\bgit\s+(status|diff|log)\b"),
+}
+
+_PYTEST_BANNER = re.compile(r"^={3,}.*(?:test session starts|\bin \d[\d.]*s\b).*={3,}$")
+_FRAME_LINE = re.compile(r"^\s*File \"|^\S.*:\d+: in \S+")
+_FAILURE_HEADER = re.compile(r"^_{2,} .* _{2,}$")
+
 _SENSITIVE_PATTERNS = (
     re.compile(r"BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY"),
     re.compile(r"AKIA[0-9A-Z]{16}"),
@@ -92,7 +123,17 @@ def _pass(evidence: ExecutionEvidence, fmt: str, reason: str) -> FilterResult:
     return FilterResult(action="pass", output=evidence.output, format=fmt, diagnostics=(reason,))
 
 
-def _pytest_filter(evidence: ExecutionEvidence, lines: list[str]) -> FilterResult | None:
+def _pytest_filter(
+    evidence: ExecutionEvidence, lines: list[str], *, strict: bool
+) -> FilterResult | None:
+    # No command identity: require banner structure, or real FAILED summary
+    # lines (path::test shape) that prose does not produce.
+    has_banner = any(_PYTEST_BANNER.match(line.strip()) for line in lines)
+    has_failed = any(
+        (line.startswith("FAILED ") or line.startswith("ERROR ")) and "::" in line for line in lines
+    )
+    if strict and not (has_banner or has_failed):
+        return None
     summary: re.Match[str] | None = None
     summary_line = ""
     for line in lines:
@@ -127,6 +168,9 @@ def _pytest_filter(evidence: ExecutionEvidence, lines: list[str]) -> FilterResul
             stripped.startswith("E ")
             or "AssertionError" in line
             or ("assert " in stripped and ("==" in stripped or "!=" in stripped))
+            or _FRAME_LINE.match(line)
+            or stripped.startswith(">")
+            or _FAILURE_HEADER.match(stripped)
         ):
             kept.append(stripped)
     total_lines = len(lines)
@@ -147,7 +191,9 @@ def _pytest_filter(evidence: ExecutionEvidence, lines: list[str]) -> FilterResul
     )
 
 
-def _compiler_filter(evidence: ExecutionEvidence, lines: list[str]) -> FilterResult | None:
+def _compiler_filter(
+    evidence: ExecutionEvidence, lines: list[str], *, strict: bool
+) -> FilterResult | None:
     diagnostics: list[str] = []
     seen: dict[str, int] = {}
     for line in lines:
@@ -162,6 +208,17 @@ def _compiler_filter(evidence: ExecutionEvidence, lines: list[str]) -> FilterRes
     ]
     if not any(_COMPILER_LINE.search(ln) for ln in diagnostics):
         return None
+    if strict:
+        nonblank = [ln for ln in lines if ln.strip()]
+        diag_count = sum(1 for ln in diagnostics if _COMPILER_LINE.search(ln))
+        # Diagnostic-bearing lines include compiler notes; count them in the
+        # raw output (dedup would collapse repeated notes). Scattered
+        # lookalikes in prose stay a small minority.
+        bearing = sum(
+            1 for ln in lines if _COMPILER_LINE.search(ln) or ln.strip().startswith("note:")
+        )
+        if diag_count < 1 or bearing < 3 or (nonblank and bearing < 0.25 * len(nonblank)):
+            return None
     omitted = max(0, len(lines) - len(diagnostics))
     body = [_header(evidence, "compiler", omitted)]
     body.extend(diagnostics)
@@ -173,9 +230,12 @@ def _compiler_filter(evidence: ExecutionEvidence, lines: list[str]) -> FilterRes
     )
 
 
-def _git_filter(evidence: ExecutionEvidence, lines: list[str]) -> FilterResult | None:
+def _git_filter(
+    evidence: ExecutionEvidence, lines: list[str], *, strict: bool
+) -> FilterResult | None:
     porcelain = [line for line in lines if _GIT_PORCELAIN.match(line)]
-    if len(porcelain) >= 10:
+    nonblank = [line for line in lines if line.strip()]
+    if len(porcelain) >= 10 and len(porcelain) == len(nonblank):
         # Group by XY status: every filename survives, prefix repetition does not.
         groups: dict[str, list[str]] = {}
         order: list[str] = []
@@ -231,13 +291,25 @@ def transform_tool_output(evidence: ExecutionEvidence, *, recoverable: bool) -> 
         return _pass(evidence, "unknown", "small output bypass")
 
     lines = output.splitlines()
-    for _fmt, fn in (
+    command = evidence.command.strip().lower()
+    original_est = _estimate_tokens(output)
+    for fmt, fn in (
         ("pytest", _pytest_filter),
         ("compiler", _compiler_filter),
         ("git", _git_filter),
     ):
-        result = fn(evidence, lines)
-        if result is not None and len(result.output) < len(output):
+        if command:
+            if not _COMMAND_PATTERNS[fmt].search(command):
+                continue  # command identity contradicts this format
+            strict = False
+        else:
+            strict = True  # no command identity: validated structure required
+        result = fn(evidence, lines, strict=strict)
+        if result is None:
+            continue
+        # Net-benefit gate includes the recovery wrapper the caller appends;
+        # character counts are not tokens (A12).
+        if _estimate_tokens(result.output) + RECOVERY_WRAPPER_TOKENS < original_est:
             return result
     return _pass(evidence, "unknown", "unknown format")
 

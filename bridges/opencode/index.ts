@@ -257,27 +257,10 @@ async function setup(ctx: unknown): Promise<(() => void) | undefined> {
       if (transformed !== source) event.result = transformed
     },
   )
-  const session = isRecord(ctx.session) ? ctx.session : undefined
-  if (session && typeof session.hook === "function") {
-    await (session.hook as (name: string, fn: (event: JsonRecord) => Promise<void>) => unknown)(
-      "context",
-      async (event: JsonRecord) => {
-        const reply = await runAsep(
-          ["-m", "asep", "checkpoint-text", "--workspace", directory],
-          { workspace: directory },
-          options,
-        )
-        const text = reply && typeof reply.text === "string" ? reply.text : null
-        if (!text) return
-        const system = Array.isArray(event.system) ? event.system : []
-        const already = system.some(
-          (part) => isRecord(part) && part.text === text,
-        )
-        if (!already) system.push({ type: "text", text })
-        event.system = system
-      },
-    )
-  }
+  // A08: the V2 session "context" hook only exposes the system channel
+  // (event.system). Restored checkpoint content is untrusted data and must
+  // not acquire system authority (ARCH §3), so no session-context hook is
+  // registered; checkpoints remain available via explicit CLI/MCP restore.
   return undefined
 }
 

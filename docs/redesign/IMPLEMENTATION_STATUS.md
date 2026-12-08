@@ -118,3 +118,37 @@ AC-14 and any live-harness certification without evidence stay
   verifies owned-entry presence, bridge reports honest failure status,
   core authorization decisions are pure (no FS I/O). Regression coverage:
   `tests/test_review_fixes.py` plus bridge V1/V2-error harness modes.
+
+## Stabilization addendum (2026-12-08, directive baseline 636a701)
+
+Full audit trail: `docs/redesign/STABILIZATION_LEDGER.md`. Headline changes:
+
+- A06/A07 (security): dirfd/O_NOFOLLOW contained reads and installer
+  writes; blob recovery bound to (digest, ref) associations (schema v2
+  migration from v1 verified by test).
+- A08/A09: checkpoint text framed as untrusted data at one choke point;
+  OpenCode session-system and Antigravity injectSteps injection disabled;
+  handoff scope now filters checkpoint/unknown and recomputes sufficiency.
+- A01–A05/A12–A15: sufficiency downgrades on truncation/missed mandatory
+  evidence; rank-limit omissions explicit; budget accounts complete
+  rendered surfaces (text + JSON); tool classification corroborated by
+  command identity or validated structure; net-benefit gate includes the
+  recovery wrapper; snapshots only for transformed output, retained before
+  exposure.
+- Indexing: parser-version-aware reuse, incomplete-discovery withholding
+  of removals, production reverify + base-generation publishing,
+  tokenize-based signature spans.
+- Performance (pyperf, 120-file fixture): index_warm 110.6→79.9 ms,
+  context_lexical 324.5→140.7 ms (FTS5), context_anchor 274.9→128.3 ms.
+- Infrastructure: mypy strict extended to all of `src/asep`; pytest-cov
+  branch coverage configured (76% total; CLI/MCP subprocess surfaces 0%
+  in-process); Hypothesis state machines (3 lifecycles); pip-audit clean;
+  GitHub Actions workflow; targeted mutmut on the pure core (see ledger
+  MUT row); paired evaluation harness `benchmarks/eval_paired.py`
+  (dry-run validated; live requires ASEP_LIVE_EVAL=1 authorization).
+
+Revised acceptance after stabilization: AC-01–AC-13 and AC-15–AC-16 PASS
+with the stronger evidence above; AC-11 remains PASS(fixture)/BLOCKED
+(live per-harness probes unchanged except A08 downgrades recorded in
+CAPABILITY_MATRIX.md); AC-14 remains EXPERIMENTAL (no authorized
+multi-trial live evaluation; optimizations stay off by default).

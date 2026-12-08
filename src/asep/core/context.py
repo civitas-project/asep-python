@@ -173,9 +173,24 @@ class BundleItem:
     encoding: str = "utf-8"
     provenance: str = "workspace"
 
+    def header_line(self) -> str:
+        """Exact per-item header line emitted by `render_text` (A03)."""
+        span_desc = (
+            f"lines={self.span.line_start}-{self.span.line_end} "
+            f"bytes={self.span.start}-{self.span.end}"
+            if self.span
+            else "span=whole"
+        )
+        return (
+            f"--- {self.relpath} ref={self.ref_id} version={self.version_digest[:12]} "
+            f"fidelity={self.fidelity.value} {span_desc} "
+            f"encoding={self.encoding} provenance={self.provenance} ---"
+        )
+
     @property
     def cost_estimate(self) -> int:
-        return estimate_tokens(self.body) + 16
+        # Complete emitted block: header line + body + separators (A03).
+        return estimate_tokens(self.header_line() + "\n" + self.body) + 2
 
 
 @dataclass(frozen=True)
@@ -248,17 +263,7 @@ def render_text(bundle: ContextBundle) -> str:
         key=lambda i: (i.relpath, i.span.start if i.span else 0, i.ref_id),
     )
     for item in ordered:
-        span_desc = (
-            f"lines={item.span.line_start}-{item.span.line_end} "
-            f"bytes={item.span.start}-{item.span.end}"
-            if item.span
-            else "span=whole"
-        )
-        lines.append(
-            f"--- {item.relpath} ref={item.ref_id} version={item.version_digest[:12]} "
-            f"fidelity={item.fidelity.value} {span_desc} "
-            f"encoding={item.encoding} provenance={item.provenance} ---"
-        )
+        lines.append(item.header_line())
         lines.append(item.body.rstrip("\n"))
     for omitted in bundle.omitted:
         lines.append(

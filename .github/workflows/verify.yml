@@ -1,0 +1,43 @@
+name: verify
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Set up Python ${{ matrix.python-version }}
+        run: uv python install ${{ matrix.python-version }}
+      - name: Locked sync
+        run: uv sync --locked
+      - name: Ruff check
+        run: uv run ruff check .
+      - name: Ruff format
+        run: uv run ruff format --check .
+      - name: mypy strict (all first-party modules)
+        run: uv run mypy --strict src/asep
+      - name: Tests with coverage
+        run: uv run pytest --cov=asep --cov-branch --cov-report=term-missing -q
+      - name: Dependency audit
+        run: uv run pip-audit
+      - name: Build distributions
+        run: uv build
+      - name: Installed-wheel smoke
+        run: |
+          uv venv /tmp/asep-smoke --python ${{ matrix.python-version }}
+          uv pip install --python /tmp/asep-smoke/bin/python dist/asep-*.whl
+          /tmp/asep-smoke/bin/python -m asep --help >/dev/null
+          /tmp/asep-smoke/bin/python -m asep --version
