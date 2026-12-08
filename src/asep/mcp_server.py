@@ -48,10 +48,16 @@ def build_server(workspace: Path) -> MCPServer:
         max_candidates: int = 64,
     ) -> dict[str, object]:
         """Retrieve versioned context for a query and/or symbol anchors."""
+        if len(query) > 4096 or len(anchors or []) > 32:
+            raise ValueError("query/anchors exceed MCP bounds")
+        if budget_tokens is not None and budget_tokens < 0:
+            raise ValueError("budget_tokens must be >= 0")
+        if not (0 <= expand_hops <= 8) or not (1 <= max_candidates <= 512):
+            raise ValueError("expand_hops/max_candidates out of bounds")
         try:
             resolved_fidelity = Fidelity(fidelity)
-        except ValueError:
-            resolved_fidelity = Fidelity.AUTO
+        except ValueError as exc:
+            raise ValueError(f"unknown fidelity: {fidelity!r}") from exc
         bundle = service.build_context(
             query=query,
             anchors=tuple(anchors or ()),

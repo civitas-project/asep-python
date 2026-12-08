@@ -1,5 +1,7 @@
 """Typed information contracts and authorization policy (ARCH §3, §10)."""
 
+from pathlib import Path
+
 from asep.core.information import (
     AuthorizationPolicy,
     Decision,
@@ -35,44 +37,33 @@ def test_scope_from_root_is_stable(tmp_path) -> None:
 
 def test_policy_allows_normal_in_root_path(tmp_path) -> None:
     policy: AuthorizationPolicy = authorization_policy_for(tmp_path)
-    assert policy.decide(tmp_path / "src" / "x.py") is Decision.ALLOW
+    assert policy.decide_relpath("src/x.py") is Decision.ALLOW
 
 
 def test_policy_denies_path_escape(tmp_path) -> None:
     policy = authorization_policy_for(tmp_path)
-    assert policy.decide(tmp_path / ".." / "secret.txt") is Decision.DENY
-    assert policy.decide(tmp_path / "a" / ".." / ".." / "secret.txt") is Decision.DENY
+    assert policy.decide_relpath("../secret.txt") is Decision.DENY
+    assert policy.decide_relpath("a/../../secret.txt") is Decision.DENY
+    assert policy.decide_relpath("/etc/passwd") is Decision.DENY
 
 
 def test_policy_denies_secrets_and_credentials(tmp_path) -> None:
     policy = authorization_policy_for(tmp_path)
     for name in (".env", "id_rsa", "server.pem", "credentials.json", "token.key"):
-        assert policy.decide(tmp_path / name) is Decision.DENY, name
+        assert policy.decide_relpath(name) is Decision.DENY, name
 
 
 def test_policy_denies_vcs_internals(tmp_path) -> None:
     policy = authorization_policy_for(tmp_path)
-    assert policy.decide(tmp_path / ".git" / "config") is Decision.DENY
+    assert policy.decide_relpath(".git/config") is Decision.DENY
 
 
-def test_policy_symlink_escape_denied(tmp_path) -> None:
-    outside = tmp_path.parent / "outside-target.txt"
-    outside.write_text("secret")
-    ws = tmp_path / "ws"
-    ws.mkdir()
-    link = ws / "link.txt"
-    link.symlink_to(outside)
-    policy = authorization_policy_for(ws)
-    assert policy.decide(link) is Decision.DENY
-
-
-def test_policy_in_root_symlink_denied_by_default(tmp_path) -> None:
-    target = tmp_path / "real.txt"
-    target.write_text("data")
-    link = tmp_path / "alias.txt"
-    link.symlink_to(target)
-    policy = authorization_policy_for(tmp_path)
-    assert policy.decide(link) is Decision.DENY
+def test_policy_symlink_component_denied_when_flagged() -> None:
+    policy = authorization_policy_for(Path("/ws"))
+    assert policy.decide_relpath("link.txt", has_symlink_component=True) is Decision.DENY
+    assert policy.decide_relpath("link.txt") is Decision.ALLOW
+    relaxed = AuthorizationPolicy(root=Path("/ws"), allow_symlinks=True)
+    assert relaxed.decide_relpath("link.txt", has_symlink_component=True) is Decision.ALLOW
 
 
 def test_sourceref_carries_version_and_provenance() -> None:

@@ -20,6 +20,7 @@ from asep import __version__
 from asep.application import AsepError, AsepService, DeniedError
 from asep.core.context import Fidelity, render_text
 from asep.core.lifecycle import Checkpoint
+from asep.installer import InstallConflictError
 from asep.storage import CorruptStoreError
 
 EXIT_CODES = {"ok": 0, "stale": 2, "expired": 2, "unavailable": 2, "denied": 3, "not_found": 3}
@@ -63,6 +64,9 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("recover", help="recover exact bytes for a ref")
     _add_workspace(p)
     p.add_argument("--ref", required=True)
+    p.add_argument(
+        "--fidelity", default="exact", choices=["exact"], help="recovery is always exact bytes"
+    )
     p.add_argument("--version", default=None)
     p.add_argument("--start", type=int, default=None)
     p.add_argument("--end", type=int, default=None)
@@ -153,6 +157,8 @@ def _cmd_context(args: argparse.Namespace) -> int:
     )
     payload = {"version": 1, "status": bundle.sufficiency.value, "bundle": bundle.to_dict()}
     _emit(payload, as_json=args.json, text=render_text(bundle))
+    if bundle.sufficiency.value in ("blocked", "unknown"):
+        return 2
     return 0
 
 
@@ -405,6 +411,9 @@ def main(argv: list[str] | None = None) -> int:
     except CorruptStoreError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 4
+    except InstallConflictError as exc:
+        print(f"conflict: {exc}", file=sys.stderr)
+        return 3
     except DeniedError as exc:
         print(f"denied: {exc}", file=sys.stderr)
         return 3

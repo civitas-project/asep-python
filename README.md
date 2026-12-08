@@ -27,10 +27,67 @@ uv run asep doctor --harness opencode
 uv run asep install --harness opencode --scope project --dry-run
 ```
 
-MCP (stdio) exposes two bounded tools, `context` and `recover`:
+MCP (stdio) exposes two bounded tools, `context` and `recover`. The
+workspace is fixed when the server launches (never taken from tool
+arguments):
 
 ```sh
 uv run asep mcp --workspace .
 ```
+
+Output modes: human-readable text by default, stable JSON envelope with
+`--json`. Recovery exit codes: 0 ok, 2 stale/expired/unavailable,
+3 denied/not-found, 4 store/internal error. Insufficient budget returns
+`partial` coverage with explicit omitted refs — never silent truncation.
+
+## Harness integration (project scope only)
+
+```sh
+uv run asep doctor --harness opencode
+uv run asep install --harness opencode --dry-run   # review the plan first
+uv run asep install --harness opencode
+uv run asep uninstall --harness opencode
+```
+
+Supported harnesses: `opencode`, `claude-code`, `codex`, `antigravity`.
+Installs are dry-run-capable, idempotent, backup-backed, and remove only
+ASEP-owned entries; unrelated configuration is preserved. Automatic
+tool-result transformation stays **off** unless explicitly enabled in the
+adapter configuration (see `docs/redesign/CAPABILITY_MATRIX.md` for the
+per-capability fixture/live evidence; Codex and Antigravity `PostToolUse`
+have no documented replacement field, so ASEP observes there and the
+supported path is the explicit MCP/CLI tools).
+
+## Privacy and local state
+
+- All state is local: `<workspace>/.asep/` (SQLite index, checkpoints,
+  optional snapshots, installer backups/manifests). Nothing is sent to a
+  provider; the core has no network access.
+- Credential material (`.env`, keys, certificates, credential files) and
+  `.git` internals are denied by policy at index, context, and recovery
+  time. Symlinks are not followed.
+- Exact originals are retained only with opt-in snapshots
+  (`ASEP_SNAPSHOT_BLOBS=1`); otherwise recovery honestly reports
+  stale/unavailable instead of approximating.
+- `asep purge` removes expired checkpoints/snapshots; `asep purge --all`
+  removes ASEP's own state directory for the workspace. Secure-deletion
+  limits of SQLite/filesystem backups apply (no erasure promise).
+
+## Development
+
+```sh
+uv sync --locked
+uv run ruff check .
+uv run ruff format --check .
+uv run mypy --strict src/asep/core
+uv run pytest -q
+uv build
+python3 benchmarks/run_offline.py   # offline ablation; estimates, not savings
+```
+
+Status of every milestone/acceptance row with evidence:
+`docs/redesign/IMPLEMENTATION_STATUS.md`. Empirical token-savings
+certification (AC-14) remains experimental/off until a controlled,
+authorized live evaluation demonstrates it under the hard constraints.
 
 Version 1.0.0. No first-party Rust is required at runtime.

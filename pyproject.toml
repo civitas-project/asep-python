@@ -29,8 +29,10 @@ dev = [
 packages = ["src/asep"]
 force-include = { "bridges/opencode/index.ts" = "asep/_bridges/opencode/index.ts" }
 
-[tool.hatch.build.targets.sdist]
-force-include = { "bridges/opencode/index.ts" = "asep/_bridges/opencode/index.ts" }
+# sdist keeps bridges/opencode/index.ts at the project root (VCS-tracked);
+# the wheel force-include above maps it into the package. Do not add an
+# sdist force-include: it would move the source path and break the
+# wheel-from-sdist build.
 
 [tool.ruff]
 target-version = "py312"

@@ -200,10 +200,19 @@ export const AsepOpenCodePlugin = async (
         seen.add(key)
         if (seen.size > 256) seen.delete(seen.values().next().value as string)
       }
+      const meta = isRecord(output.metadata) ? output.metadata : {}
+      const exitCode =
+        typeof meta.exitCode === "number"
+          ? meta.exitCode
+          : typeof meta.exit_code === "number"
+            ? meta.exit_code
+            : undefined
       const transformed = await maybeTransform(output.output, {
         workspace: directory,
         tool: isRecord(input) && typeof input.tool === "string" ? input.tool : "unknown",
-        status: "completed",
+        status:
+          exitCode === undefined ? "unknown" : exitCode === 0 ? "success" : "failure",
+        exit_code: exitCode,
       }, options)
       if (transformed !== output.output) output.output = transformed
     },
@@ -227,19 +236,25 @@ async function setup(ctx: unknown): Promise<(() => void) | undefined> {
   await (tool.hook as (name: string, fn: (event: JsonRecord) => Promise<void>) => unknown)(
     "execute.after",
     async (event: JsonRecord) => {
-      if (event.status !== "completed") return
+      if (event.status !== "completed" && event.status !== "error") return
       const key = eventKey(event)
       if (key) {
         if (seen.has(key)) return
         seen.add(key)
         if (seen.size > 256) seen.delete(seen.values().next().value as string)
       }
-      const transformed = await maybeTransform(event.result, {
+      const failed = event.status === "error"
+      // Only transform when the result itself carries text we can replace in
+      // shape; never rewrite an error object into a bare string.
+      if (failed && extractText(event.result) === null) return
+      const source = event.result
+      const transformed = await maybeTransform(source, {
         workspace: directory,
         tool: typeof event.tool === "string" ? event.tool : "unknown",
-        status: "completed",
+        status: failed ? "failure" : "success",
+        exit_code: typeof event.exitCode === "number" ? event.exitCode : undefined,
       }, options)
-      if (transformed !== event.result) event.result = transformed
+      if (transformed !== source) event.result = transformed
     },
   )
   const session = isRecord(ctx.session) ? ctx.session : undefined

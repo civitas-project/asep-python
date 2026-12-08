@@ -157,6 +157,10 @@ class WorkspaceStore:
             except sqlite3.OperationalError:
                 conn.execute("PRAGMA journal_mode = DELETE")
             yield conn
+        except sqlite3.OperationalError as exc:
+            if "locked" in str(exc).lower():
+                raise  # contention is not corruption; callers may retry safely
+            raise CorruptStoreError(f"corrupt or unsupported store: {exc}") from exc
         except sqlite3.DatabaseError as exc:
             raise CorruptStoreError(f"corrupt or unsupported store: {exc}") from exc
         finally:
@@ -240,6 +244,23 @@ class WorkspaceStore:
                 conn.execute("BEGIN IMMEDIATE")
                 current = int(self._meta_get(conn, "generation", "0"))
                 new_generation = current + 1
+                # Drop relations owned by replaced/removed sources first, so a
+                # republished symbol_id can never inherit stale relations.
+                affected_refs: list[str] = []
+                for relpath in [*removed_relpaths, *(s.relpath for s in changed)]:
+                    row = conn.execute(
+                        "SELECT ref_id FROM sources WHERE relpath=?", (relpath,)
+                    ).fetchone()
+                    if row:
+                        affected_refs.append(row["ref_id"])
+                for ref_id in affected_refs:
+                    conn.execute(
+                        "DELETE FROM relations WHERE from_id IN"
+                        " (SELECT symbol_id FROM symbols WHERE ref_id=?)"
+                        " OR to_id IN (SELECT symbol_id FROM symbols WHERE ref_id=?)"
+                        " OR from_id LIKE ?",
+                        (ref_id, ref_id, f"{ref_id}:%"),
+                    )
                 for relpath in removed_relpaths:
                     conn.execute("DELETE FROM sources WHERE relpath=?", (relpath,))
                 for source in changed:
@@ -397,19 +418,42 @@ class WorkspaceStore:
     def blob_path(self, digest: str) -> Path:
         return self.blobs_dir / digest[:2] / digest
 
+    def blob_row(self, digest: str) -> tuple[str, str, float] | None:
+        """(ref_id, relpath, expires_at) for a tracked blob, else None."""
+        self.ensure_schema()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT ref_id, relpath, expires_at FROM blobs WHERE digest=?", (digest,)
+            ).fetchone()
+        if row is None:
+            return None
+        return str(row["ref_id"]), str(row["relpath"]), float(row["expires_at"])
+
     def put_blob(self, data: bytes, *, ref_id: str, relpath: str, expires_at: float) -> str:
         digest = hashlib.sha256(data).hexdigest()
         self.ensure_schema()
         target = self.blob_path(digest)
+        for component in (self.state_dir, self.blobs_dir, target.parent):
+            if component.is_symlink():
+                raise CorruptStoreError(f"symlinked state path refused: {component}")
         target.parent.mkdir(parents=True, exist_ok=True)
+        if target.is_symlink():
+            raise CorruptStoreError(f"symlinked blob path refused: {target}")
         if not target.exists():
-            tmp = target.with_suffix(".tmp")
-            tmp.write_bytes(data)
-            os.chmod(tmp, 0o600)
-            if hashlib.sha256(tmp.read_bytes()).hexdigest() != digest:
+            import tempfile
+
+            fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=".tmp-")
+            tmp = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(data)
+                os.chmod(tmp, 0o600)
+                if hashlib.sha256(tmp.read_bytes()).hexdigest() != digest:
+                    raise CorruptStoreError("blob digest verification failed during write")
+                os.replace(tmp, target)
+            except BaseException:
                 tmp.unlink(missing_ok=True)
-                raise CorruptStoreError("blob digest verification failed during write")
-            os.replace(tmp, target)
+                raise
         with self._connect() as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO blobs(digest, ref_id, relpath, size, created_at,"
@@ -562,12 +606,28 @@ class WorkspaceStore:
         return [dict(row) for row in rows]
 
     def clear_all(self) -> None:
-        """Remove only this store's own state directory contents."""
+        """Remove only this store's own state directory contents.
+
+        Refuses symlinked state directories and never descends into symlinked
+        subdirectories, so a planted symlink cannot redirect deletion outside
+        the workspace (ARCH §10).
+        """
         state = self.db_path.parent
-        if state.exists():
-            for path in sorted(state.rglob("*"), reverse=True):
-                if path.is_dir() and not path.is_symlink():
-                    path.rmdir()
-                elif path.exists() or path.is_symlink():
-                    path.unlink()
-            state.rmdir()
+        if state.is_symlink():
+            raise CorruptStoreError(f"symlinked state directory refused: {state}")
+        if not state.exists():
+            return
+        for dirpath, dirnames, filenames in os.walk(state, followlinks=False):
+            for name in filenames:
+                path = Path(dirpath) / name
+                path.unlink()  # unlinking a symlink removes the link, not its target
+            for name in list(dirnames):
+                link = Path(dirpath) / name
+                if link.is_symlink():
+                    link.unlink()
+                    dirnames.remove(name)
+        for dirpath, dirnames, _filenames in os.walk(state, topdown=False):
+            _ = dirnames
+            if Path(dirpath) != state:
+                Path(dirpath).rmdir()
+        state.rmdir()

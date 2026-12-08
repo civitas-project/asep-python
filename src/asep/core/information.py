@@ -1,8 +1,9 @@
 """Unified information contracts and authorization policy (ARCH §3, §10).
 
 Pure data and decisions only: no filesystem, storage, transport, or harness
-imports. Path decisions are computed from typed values; actual filesystem
-access happens in adapters, which must re-check authorization at access time.
+imports, and no filesystem access. Authorization decisions are pure
+functions of a workspace-relative path plus explicit symlink flags supplied
+by the calling adapter; adapters re-check at access time.
 """
 
 from __future__ import annotations
@@ -34,7 +35,7 @@ def content_digest(data: bytes) -> str:
 
 
 def make_workspace_id(root: Path) -> str:
-    canonical = str(root.resolve())
+    canonical = str(root.absolute())
     return "ws_" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
 
 
@@ -55,9 +56,14 @@ def is_secret_relpath(relpath: str) -> bool:
             return True
         if low in SECRET_BASENAMES:
             return True
-        if (low == ".env" or low.startswith(".env.")) and low != ".env.example":
+        if low in (".envrc", "auth.json"):
+            return True
+        env_like = low == ".env" or low.startswith(".env.") or low.endswith(".env")
+        if env_like and low != ".env.example":
             return True
         if "credential" in low and low.endswith((".json", ".txt", "")):
+            return True
+        if "secret" in low and low.endswith((".yaml", ".yml", ".json", ".txt", ".env")):
             return True
         if low.endswith(tuple(SECRET_SUFFIXES)) and not low.endswith(".pub"):
             return True
@@ -81,37 +87,23 @@ class AuthorizationPolicy:
     policy_version: int = 1
     allow_symlinks: bool = False
 
-    def decide(self, path: Path) -> Decision:
-        target = path if path.is_absolute() else self.root / path
-        # Deny any symlinked component that exists (no following, ARCH §4/§10).
-        if not self.allow_symlinks:
-            probe = target if target.is_absolute() else (self.root / target)
-            current = probe
-            chain = [probe, *probe.parents]
-            for ancestor in reversed(chain):
-                if ancestor.exists() or ancestor.is_symlink():
-                    if ancestor.is_symlink():
-                        return Decision.DENY
-                    current = ancestor
-            _ = current
-        resolved = target.resolve(strict=False)
-        root = self.root.resolve()
-        if resolved == root:
+    def decide_relpath(self, relpath: str, *, has_symlink_component: bool = False) -> Decision:
+        """Pure authorization decision for a workspace-relative path.
+
+        The calling adapter supplies `has_symlink_component` from its own
+        filesystem inspection; this core function performs no I/O.
+        """
+        if has_symlink_component and not self.allow_symlinks:
             return Decision.DENY
-        try:
-            relative = resolved.relative_to(root)
-        except ValueError:
+        normalized = relpath.replace("\\", "/")
+        parts = [p for p in normalized.split("/") if p not in ("", ".")]
+        if not parts or normalized.startswith("/"):
             return Decision.DENY
-        if is_secret_relpath(relative.as_posix()):
+        if ".." in parts:
+            return Decision.DENY
+        if is_secret_relpath("/".join(parts)):
             return Decision.DENY
         return Decision.ALLOW
-
-    def decide_relpath(self, relpath: str) -> Decision:
-        if relpath.startswith("/") or ".." in Path(relpath).parts:
-            return Decision.DENY
-        if is_secret_relpath(relpath):
-            return Decision.DENY
-        return self.decide(Path(relpath))
 
 
 @dataclass(frozen=True)
@@ -122,10 +114,12 @@ class WorkspaceScope:
 
     @classmethod
     def from_root(cls, root: Path, policy_version: int = 1) -> WorkspaceScope:
-        resolved = root.resolve()
+        # `root` is expected already canonicalized by the calling adapter;
+        # absolute() is lexical and performs no filesystem access.
+        absolute = root.absolute()
         return cls(
-            workspace_id=make_workspace_id(resolved),
-            root=resolved,
+            workspace_id=make_workspace_id(absolute),
+            root=absolute,
             policy_version=policy_version,
         )
 
@@ -133,8 +127,9 @@ class WorkspaceScope:
 def authorization_policy_for(
     root: Path, policy_version: int = 1, allow_symlinks: bool = False
 ) -> AuthorizationPolicy:
+    # Lexical only (no I/O); callers pass an already-canonical root.
     return AuthorizationPolicy(
-        root=root.resolve(), policy_version=policy_version, allow_symlinks=allow_symlinks
+        root=root.absolute(), policy_version=policy_version, allow_symlinks=allow_symlinks
     )
 
 

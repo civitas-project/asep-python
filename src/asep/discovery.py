@@ -10,6 +10,7 @@ verified before and after reading; concurrent modification retries boundedly.
 from __future__ import annotations
 
 import fnmatch
+import os
 import stat
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -75,20 +76,38 @@ def _stat_key(path: Path) -> tuple[int, int, int]:
     return (st.st_ino, st.st_size, st.st_mtime_ns)
 
 
+def _read_once_nofollow(path: Path) -> tuple[bytes, tuple[int, int, int]]:
+    """Open without following a final-component symlink; return (bytes, key)."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"not a regular file: {path}")
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            data = handle.read()
+        return data, (st.st_ino, st.st_size, st.st_mtime_ns)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
 def read_stable_bytes(path: Path, *, _after_read: Callable[[], None] | None = None) -> bytes:
     """Read bytes and verify identity around the read; retry on change.
 
-    Stat metadata is a hint, so a mismatch retries (bounded) and persistent
-    instability raises `UnstableFileError` instead of returning torn bytes.
+    The final component is opened with O_NOFOLLOW where available, and the
+    opened file's identity must match the path identity before and after the
+    read (guards swap-to-symlink between listing and reading).
     """
     attempts = 4
     for _ in range(attempts):
         before = _stat_key(path)
-        data = path.read_bytes()
+        data, opened_key = _read_once_nofollow(path)
         if _after_read is not None:
             _after_read()
         after = _stat_key(path)
-        if before == after:
+        if before == after == opened_key:
             return data
     raise UnstableFileError(f"file kept changing during read: {path}")
 
@@ -227,7 +246,12 @@ def discover(
             skipped.append(Skipped(relpath=relpath, reason="limit"))
             diagnostics.append(f"max_files={max_files} reached; further files skipped")
             break
-        if policy.decide(path) is not Decision.ALLOW:
+        if policy.decide_relpath(relpath) is not Decision.ALLOW:
+            skipped.append(Skipped(relpath=relpath, reason="denied"))
+            continue
+        try:
+            path.resolve(strict=False).relative_to(resolved_root)
+        except ValueError:
             skipped.append(Skipped(relpath=relpath, reason="denied"))
             continue
         try:

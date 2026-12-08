@@ -71,10 +71,10 @@ def aggregate_attempts(events: list[UsageEvent] | tuple[UsageEvent, ...]) -> Agg
 
     Every distinct request counts once, including failed attempts.
     """
-    best: dict[tuple[str, str], UsageEvent] = {}
+    best: dict[tuple[str, str, str], UsageEvent] = {}
     duplicates = 0
     for event in events:
-        key = (event.provider, event.request_id)
+        key = (event.provider, event.request_id, event.attempt_id)
         if key in best:
             duplicates += 1
             prev_total = normalize_event_total(best[key]) or 0

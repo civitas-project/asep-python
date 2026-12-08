@@ -131,11 +131,15 @@ def _pytest_filter(evidence: ExecutionEvidence, lines: list[str]) -> FilterResul
             kept.append(stripped)
     total_lines = len(lines)
     omitted = max(0, total_lines - len(kept))
-    parts = counts.get("failed", 0), counts.get("passed", 0)
-    count_text = f"{parts[0]} failed, {parts[1]} passed"
-    extra = {k: v for k, v in counts.items() if k not in ("failed", "passed") and v}
-    if extra:
-        count_text += ", " + ", ".join(f"{v} {k}" for k, v in sorted(extra.items()))
+    if summary is None:
+        # Never fabricate counts the output did not report.
+        count_text = f"{len(failed_lines)} failed (from FAILED lines; summary absent)"
+    else:
+        parts = counts.get("failed", 0), counts.get("passed", 0)
+        count_text = f"{parts[0]} failed, {parts[1]} passed"
+        extra = {k: v for k, v in counts.items() if k not in ("failed", "passed") and v}
+        if extra:
+            count_text += ", " + ", ".join(f"{v} {k}" for k, v in sorted(extra.items()))
     body = [_header(evidence, "pytest", omitted), f"pytest: {count_text}"]
     body.extend(kept)
     return FilterResult(
@@ -147,15 +151,18 @@ def _compiler_filter(evidence: ExecutionEvidence, lines: list[str]) -> FilterRes
     diagnostics: list[str] = []
     seen: dict[str, int] = {}
     for line in lines:
-        if _COMPILER_LINE.search(line):
+        is_note = line.strip().startswith("note:")
+        if _COMPILER_LINE.search(line) or is_note:
             seen[line] = seen.get(line, 0) + 1
             if seen[line] == 1:
                 diagnostics.append(line)
-    if not diagnostics:
+    # Compile-note lines are diagnostic context: keep them (deduped above).
+    diagnostics = [
+        ln for ln in diagnostics if _COMPILER_LINE.search(ln) or ln.strip().startswith("note:")
+    ]
+    if not any(_COMPILER_LINE.search(ln) for ln in diagnostics):
         return None
     omitted = max(0, len(lines) - len(diagnostics))
-    notes = [ln for ln in diagnostics if "note:" in ln]
-    _ = notes
     body = [_header(evidence, "compiler", omitted)]
     body.extend(diagnostics)
     repeated = {ln: n for ln, n in seen.items() if n > 1}
@@ -169,9 +176,21 @@ def _compiler_filter(evidence: ExecutionEvidence, lines: list[str]) -> FilterRes
 def _git_filter(evidence: ExecutionEvidence, lines: list[str]) -> FilterResult | None:
     porcelain = [line for line in lines if _GIT_PORCELAIN.match(line)]
     if len(porcelain) >= 10:
+        # Group by XY status: every filename survives, prefix repetition does not.
+        groups: dict[str, list[str]] = {}
+        order: list[str] = []
+        for line in porcelain:
+            code, path = line[:2], line[3:]
+            if code not in groups:
+                groups[code] = []
+                order.append(code)
+            groups[code].append(path)
         omitted = max(0, len(lines) - len(porcelain))
         body = [_header(evidence, "git", omitted), f"git: {len(porcelain)} entries"]
-        body.extend(porcelain)
+        for code in order:
+            files = groups[code]
+            body.append(f"{code} x{len(files)}:")
+            body.extend(f"  {path}" for path in files)
         return FilterResult(
             action="transform", output="\n".join(body) + "\n", format="git", omitted_lines=omitted
         )
@@ -212,15 +231,13 @@ def transform_tool_output(evidence: ExecutionEvidence, *, recoverable: bool) -> 
         return _pass(evidence, "unknown", "small output bypass")
 
     lines = output.splitlines()
-    for fmt, fn in (
+    for _fmt, fn in (
         ("pytest", _pytest_filter),
         ("compiler", _compiler_filter),
         ("git", _git_filter),
     ):
         result = fn(evidence, lines)
         if result is not None and len(result.output) < len(output):
-            return result
-        if result is not None and fmt == "git":
             return result
     return _pass(evidence, "unknown", "unknown format")
 

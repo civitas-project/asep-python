@@ -115,6 +115,17 @@ def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _assert_no_symlink(workspace: Path, target: Path) -> None:
+    """Refuse writes through any symlinked component at or below workspace."""
+    probe = target
+    while True:
+        if probe.is_symlink():
+            raise InstallConflictError(f"refusing to follow symlinked path: {probe}")
+        if probe == workspace or probe.parent == probe:
+            break
+        probe = probe.parent
+
+
 def _manifest_path(workspace: Path, harness: str) -> Path:
     return workspace / ".asep" / f"install-manifest-{harness}.json"
 
@@ -138,11 +149,14 @@ def _backup(workspace: Path, harness: str, target: Path) -> str | None:
         return None
     data = target.read_bytes()
     backup_dir = workspace / ".asep" / "backups"
+    _assert_no_symlink(workspace, backup_dir)
     backup_dir.mkdir(parents=True, exist_ok=True)
     name = f"{harness}-{target.name}.{_sha(data)[:8]}.bak"
     dest = backup_dir / name
+    _assert_no_symlink(workspace, dest)
     if not dest.exists():
         dest.write_bytes(data)
+        dest.chmod(0o600)
     return dest.relative_to(workspace).as_posix()
 
 
@@ -182,7 +196,18 @@ def _install_opencode(workspace: Path, *, dry_run: bool, force: bool) -> Install
         current = dest.read_bytes()
         if current == bridge:
             result.changed = []
-            result.manifest = _manifest_path(workspace, "opencode").as_posix()
+            manifest_rel = _manifest_path(workspace, "opencode").relative_to(workspace).as_posix()
+            result.manifest = manifest_rel
+            if not dry_run and _load_manifest(workspace, "opencode") is None:
+                _save_manifest(
+                    workspace,
+                    "opencode",
+                    {
+                        "version": 1,
+                        "harness": "opencode",
+                        "owned_files": [{"path": rel, "sha256": _sha(bridge), "backup": None}],
+                    },
+                )
             return result
         entry = owned.get(rel)
         if (entry is None or entry.get("sha256") != _sha(current)) and not force:
@@ -191,7 +216,12 @@ def _install_opencode(workspace: Path, *, dry_run: bool, force: bool) -> Install
     if dry_run:
         result.changed = [rel]
         return result
-    backup = _backup(workspace, "opencode", dest) if dest.exists() else None
+    try:
+        _assert_no_symlink(workspace, dest)
+        backup = _backup(workspace, "opencode", dest) if dest.exists() else None
+    except InstallConflictError as exc:
+        result.conflicts.append(str(exc))
+        return result
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_bytes(bridge)
     new_manifest = {
@@ -239,8 +269,22 @@ def _uninstall_opencode(workspace: Path, *, dry_run: bool) -> InstallResult:
 
 def _claude_entry() -> dict[str, Any]:
     return {
-        "matcher": "Bash",
-        "hooks": [_hook_command(["hook", "--harness", "claude-code", "--event", "PostToolUse"])],
+        "PostToolUse": [
+            {
+                "matcher": "Bash",
+                "hooks": [
+                    _hook_command(["hook", "--harness", "claude-code", "--event", "PostToolUse"])
+                ],
+            }
+        ],
+        "SessionStart": [
+            {
+                "matcher": "startup|resume|clear|compact",
+                "hooks": [
+                    _hook_command(["hook", "--harness", "claude-code", "--event", "SessionStart"])
+                ],
+            }
+        ],
     }
 
 
@@ -292,20 +336,14 @@ def _install_json(workspace: Path, harness: str, *, dry_run: bool, force: bool) 
         target = workspace / ".claude" / "settings.json"
         rel = target.relative_to(workspace).as_posix()
         entry = _claude_entry()
-        section = ("hooks", "PostToolUse")
-        entry_is_group = True
     elif harness == "codex":
         target = workspace / ".codex" / "hooks.json"
         rel = target.relative_to(workspace).as_posix()
         entry = _codex_entries()
-        section = ("hooks", None)
-        entry_is_group = False
     elif harness == "antigravity":
         target = workspace / ".agents" / "hooks.json"
         rel = target.relative_to(workspace).as_posix()
         entry = _antigravity_entry()
-        section = (None, None)
-        entry_is_group = False
     else:  # pragma: no cover
         raise InstallConflictError(f"unknown harness {harness}")
 
@@ -330,12 +368,14 @@ def _install_json(workspace: Path, harness: str, *, dry_run: bool, force: bool) 
             hooks = cfg.setdefault("hooks", {})
             if not isinstance(hooks, dict):
                 raise InstallConflictError("hooks is not an object")
-            groups = hooks.setdefault("PostToolUse", [])
-            if not isinstance(groups, list):
-                raise InstallConflictError("hooks.PostToolUse is not a list")
-            if not _contains_entry(groups, entry):
-                groups.append(entry)
-                changed = True
+            for event, groups in entry.items():
+                current = hooks.setdefault(event, [])
+                if not isinstance(current, list):
+                    raise InstallConflictError(f"hooks.{event} is not a list")
+                for group in groups:
+                    if not _contains_entry(current, group):
+                        current.append(group)
+                        changed = True
         elif harness == "codex":
             hooks = cfg.setdefault("hooks", {})
             cfg.setdefault("description", "ASEP hooks (project-scoped)")
@@ -355,6 +395,12 @@ def _install_json(workspace: Path, harness: str, *, dry_run: bool, force: bool) 
                 cfg["asep"] = entry
                 changed = True
             elif current_hook != entry:
+                prior = _load_manifest(workspace, "antigravity") or {}
+                owned_entries = [rec.get("owned_entry") for rec in prior.get("modified_files", [])]
+                if current_hook not in owned_entries and not force:
+                    raise InstallConflictError(
+                        "unowned 'asep' hook entry exists in hooks.json; refusing to merge"
+                    )
                 if _contains_entry([current_hook], entry):
                     changed = False
                 else:
@@ -369,7 +415,6 @@ def _install_json(workspace: Path, harness: str, *, dry_run: bool, force: bool) 
                                         changed = True
                     else:
                         raise InstallConflictError("hooks.json 'asep' entry is not an object")
-        _ = (section, entry_is_group)
         return changed
 
     try:
@@ -383,7 +428,12 @@ def _install_json(workspace: Path, harness: str, *, dry_run: bool, force: bool) 
     result.changed = [rel]
     if dry_run:
         return result
-    backup = _backup(workspace, harness, target) if existed else None
+    try:
+        _assert_no_symlink(workspace, target)
+        backup = _backup(workspace, harness, target) if existed else None
+    except InstallConflictError as exc:
+        result.conflicts.append(str(exc))
+        return result
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
     manifest = {
@@ -404,12 +454,30 @@ def _install_json(workspace: Path, harness: str, *, dry_run: bool, force: bool) 
     return result
 
 
+def _entry_present(config: dict[str, Any], harness: str, entry: Any) -> bool:
+    """True when every ASEP-owned group is still present exactly as installed."""
+    if not isinstance(entry, dict):
+        return False
+    if harness == "antigravity":
+        current = config.get("asep")
+        if not isinstance(current, dict):
+            return False
+        return all(
+            isinstance(current.get(event), list)
+            and all(group in current[event] for group in groups)
+            for event, groups in entry.items()
+        )
+    hooks = config.get("hooks")
+    if not isinstance(hooks, dict):
+        return False
+    return all(
+        isinstance(hooks.get(event), list) and all(group in hooks[event] for group in groups)
+        for event, groups in entry.items()
+    )
+
+
 def _remove_entry(config: dict[str, Any], harness: str, entry: Any) -> None:
-    if harness == "claude-code":
-        groups = config.get("hooks", {}).get("PostToolUse", [])
-        if isinstance(groups, list):
-            config["hooks"]["PostToolUse"] = [g for g in groups if g != entry]
-    elif harness == "codex":
+    if harness in ("claude-code", "codex"):
         hooks = config.get("hooks", {})
         if isinstance(hooks, dict):
             for event, owned_groups in entry.items():
@@ -447,6 +515,11 @@ def _uninstall_json(workspace: Path, harness: str, *, dry_run: bool) -> InstallR
             continue
         if not isinstance(config, dict):
             result.conflicts.append(f"{rel} is not an object; leaving it untouched")
+            continue
+        if not _entry_present(config, harness, record.get("owned_entry")):
+            result.conflicts.append(
+                f"owned entry in {rel} was modified or removed; leaving file untouched"
+            )
             continue
         _remove_entry(config, harness, record.get("owned_entry"))
         result.changed.append(rel)

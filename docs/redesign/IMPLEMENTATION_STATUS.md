@@ -5,7 +5,8 @@ Plan: `TINSEL_EXECUTION.md` (redesign execution contract). Binding specs:
 `docs/redesign/IMPLEMENTATION.md`.
 
 States: `NOT_RUN`, `IN_PROGRESS`, `PASS`, `FAIL`, `BLOCKED`, `EXPERIMENTAL`.
-AC-14 stays `EXPERIMENTAL` without measured empirical evidence; never `PASS`.
+AC-14 and any live-harness certification without evidence stay
+`EXPERIMENTAL`/`BLOCKED`; never `PASS`.
 
 ## Environment baseline (M0, 2026-12-08)
 
@@ -14,11 +15,12 @@ AC-14 stays `EXPERIMENTAL` without measured empirical evidence; never `PASS`.
   `TINSEL_EXECUTION.md` (sha256
   `06ee21b32609078febb01588173cb048fd53dd0dff365f704481ef472c35c13d`).
   No git repository, no legacy Rust sources, no manifests present.
-- Preserved: the zip stays untouched at repo root as the legacy/spec archive;
-  the three spec documents were extracted to `docs/redesign/`. No user changes
-  existed to overwrite. Global config under `~/.config/opencode/` untouched.
-- Interpreters: system CPython 3.14.8; uv 0.13.9; CPython 3.12 selected as
-  minimum per blueprint default (`.python-version` = 3.12).
+- Preserved: both files untouched at repo root (zip = legacy/spec archive);
+  spec documents extracted to `docs/redesign/`. No pre-existing user changes
+  in this workspace. Global config under `~/.config/opencode/` untouched
+  (live probe used an isolated HOME under `/tmp/opencode/asep-live-home`).
+- Tooling: uv 0.13.9; CPython 3.12.16 (`.python-version`, minimum) and
+  CPython 3.14.8 (wheel smoke + full suite). Local commits only; no push.
 
 ## Legacy disposition inventory (ARCHITECTURE §12 vs actual workspace)
 
@@ -41,70 +43,76 @@ AC-14 stays `EXPERIMENTAL` without measured empirical evidence; never `PASS`.
 
 | ID | Requirement source | Status | Implementation path | Test node(s) | Command / exit | Evidence / blocker |
 |---|---|---|---|---|---|---|
-| M0 | TINSEL §3 M0; ARCH §13 | NOT_RUN | — | — | — | — |
-| M0.1 package/lock/entry point | ARCH §2.1 | NOT_RUN | `pyproject.toml`, `uv.lock` | `tests/test_cli.py::test_help` | — | — |
-| M0.2 typed contracts + auth policy | ARCH §3, §10 | NOT_RUN | `src/asep/core/information.py` | `tests/test_core_information.py` | — | — |
-| M0.3 import boundary | AC-01 | NOT_RUN | `src/asep/core/*` | `tests/test_import_boundary.py` | — | — |
-| M0.4 offline baseline runner | ARCH §11 | NOT_RUN | `benchmarks/run_offline.py` | `tests/test_baseline_runner.py` | — | — |
-| M1 | TINSEL §3 M1; ARCH §4 | NOT_RUN | — | — | — | — |
-| M1.1 scoped discovery/ignore/symlink/size | ARCH §4 | NOT_RUN | `src/asep/discovery.py` | `tests/test_discovery.py` | — | — |
-| M1.2 Python AST + lexical fallback | ARCH §4 | NOT_RUN | `src/asep/parsers.py` | `tests/test_parsers.py` | — | — |
-| M1.3 incremental index, atomic generation | ARCH §4, §6 | NOT_RUN | `src/asep/storage.py`, `src/asep/application.py` | `tests/test_indexing.py` | — | — |
-| M1.4 CLI exact retrieval | ARCH §8 | NOT_RUN | `src/asep/cli.py` | `tests/test_cli.py` | — | — |
-| M2 | TINSEL §3 M2; ARCH §5, §7.1 | NOT_RUN | — | — | — | — |
-| M2.1 fidelity L0–L4 + bundle/budget | ARCH §3.1, §5 | NOT_RUN | `src/asep/core/context.py` | `tests/test_context.py` | — | — |
-| M2.2 recover protocol | ARCH §3.1 | NOT_RUN | `src/asep/application.py` | `tests/test_recover.py` | — | — |
-| M2.3 evidence-preserving filters | ARCH §7.1 | NOT_RUN | `src/asep/core/optimization.py` | `tests/test_tool_filter.py` | — | — |
-| M2.4 CLI/MCP shared use cases | ARCH §8 | NOT_RUN | `src/asep/mcp_server.py` | `tests/test_mcp.py` | — | — |
-| M3 | TINSEL §3 M3; ARCH §6 | NOT_RUN | — | — | — | — |
-| M3.1 SQLite persistence/transactions | ARCH §6 | NOT_RUN | `src/asep/storage.py` | `tests/test_persistence.py` | — | — |
-| M3.2 checkpoints/retention/purge/corruption | ARCH §6 | NOT_RUN | `src/asep/core/lifecycle.py` | `tests/test_persistence.py` | — | — |
-| M4 | TINSEL §3 M4; ARCH §9 | NOT_RUN | — | — | — | — |
-| M4.1 OpenCode thin bridge (V2/V1) | ARCH §9 | NOT_RUN | `bridges/opencode/index.ts` | `tests/test_opencode_bridge.py` | — | Installed OpenCode 2.4.5 probed |
-| M4.2 doctor/install/uninstall/rollback | ARCH §9.1 | NOT_RUN | `src/asep/installer.py` | `tests/test_installer.py` | — | Project scope only |
-| M5 | TINSEL §3 M5; ARCH §5, §7.2–7.3 | NOT_RUN | — | — | — | — |
-| M5.1 bounded dependency expansion | ARCH §5 | NOT_RUN | `src/asep/core/optimization.py` | `tests/test_context.py` | — | — |
-| M5.2 scoped handoff | ARCH §7.3 | NOT_RUN | `src/asep/application.py` | `tests/test_handoff.py` | — | Evidence only |
-| M5.3 stable cache-aware rendering | ARCH §5, §7.2 | NOT_RUN | `src/asep/core/context.py` | `tests/test_context.py` | — | — |
-| M5.4 ablation/measurement runner | ARCH §11 | NOT_RUN | `benchmarks/run_offline.py` | `tests/test_baseline_runner.py` | — | — |
-| M6 | TINSEL §3 M6; ARCH §9 | NOT_RUN | — | — | — | — |
-| M6.1 Claude Code adapter | ARCH §9 table | NOT_RUN | `src/asep/hooks.py` | `tests/test_hooks.py` | — | `claude` binary absent: live BLOCKED |
-| M6.2 Codex adapter | ARCH §9 table | NOT_RUN | `src/asep/hooks.py` | `tests/test_hooks.py` | — | Codex 0.166.0 present; no model call authorized |
-| M6.3 Antigravity adapter | ARCH §9 table | NOT_RUN | `src/asep/hooks.py` | `tests/test_hooks.py` | — | Binary absent: live BLOCKED |
-| M7 | TINSEL §3 M7; ARCH §11–15 | NOT_RUN | — | — | — | — |
-| M7.1 full deterministic gates | TINSEL §4 | NOT_RUN | — | whole suite | — | — |
-| M7.2 wheel/sdist isolated install smoke | ARCH §13 M7 | NOT_RUN | `pyproject.toml` | manual evidence below | — | — |
-| M7.3 matched live evaluation | ARCH §11, AC-14 | NOT_RUN | `src/asep/core/evaluation.py` | `tests/test_evaluation.py` | — | No authorized paid/live budget |
+| M0 | TINSEL §3 M0; ARCH §13 | PASS | `pyproject.toml`, `uv.lock`, core contracts, `benchmarks/run_offline.py` | `tests/test_cli.py`, `tests/test_core_information.py`, `tests/test_import_boundary.py`, `tests/test_baseline_runner.py` | `uv sync --locked` → 0; `uv run asep --help` → 0 | Gate: locked sync, CLI smoke, pure core/import/security tests, runnable baseline fixture, zip preserved byte-identical |
+| M1 | TINSEL §3 M1; ARCH §4 | PASS | `src/asep/discovery.py`, `src/asep/parsers.py`, `src/asep/storage.py` publish, `src/asep/application.py:index` | `tests/test_discovery.py`, `tests/test_parsers.py`, `tests/test_indexing.py` | `uv run pytest -q` → 0 (158 tests) | CLI reads real temp files/symbols; edit/delete/rename/missed-watch/concurrent-change tests pass; unchanged not reparsed (spy) |
+| M2 | TINSEL §3 M2; ARCH §5, §7.1 | PASS | `src/asep/core/context.py`, `src/asep/core/optimization.py`, `src/asep/cli.py`, `src/asep/mcp_server.py` | `tests/test_context.py`, `tests/test_tool_filter` via `tests/test_core_optimization.py`, `tests/test_recover.py`, `tests/test_mcp.py` | stdio MCP client test → 0 | L0–L4, budget-partial, merged spans, exact recovery, pytest/compiler/git filters with failure preservation; unknown/sensitive/unrecoverable pass through |
+| M3 | TINSEL §3 M3; ARCH §6 | PASS | `src/asep/storage.py`, `src/asep/core/lifecycle.py` | `tests/test_persistence.py`, `tests/test_recover.py` | `uv run pytest -q` → 0 | Restart, supersession, stale refs, expiry/purge, corrupt store reported, injected-failure rollback, concurrent readers/writers, cross-workspace isolation |
+| M4 | TINSEL §3 M4; ARCH §9 | PASS | `bridges/opencode/index.ts`, `src/asep/installer.py` (doctor/install/uninstall) | `tests/test_opencode_bridge.py`, `tests/test_installer.py`, `tests/test_cli.py` | bun fixture harness → 0; isolated `opencode --standalone debug agents` → plugin load logged, no error; reproducible via `scripts/probe_opencode.sh` | OpenCode 2.4.5 probed; V2 load live-verified (no model call); transform fixture-verified; automatic hook disabled unless `enabled: true`; project scope only |
+| M5 | TINSEL §3 M5; ARCH §5, §7.2–7.3 | PASS | `src/asep/core/optimization.py:expand_dependencies`, `application.build_handoff`, stable `render_text` | `tests/test_context.py`, `tests/test_handoff.py`, `tests/test_baseline_runner.py` | `uv run pytest -q` → 0 | Cycles/bounds/ambiguity, recipient-scoped handoff with versions, deterministic rendering, ablation runner (estimates only) |
+| M6 | TINSEL §3 M6; ARCH §9 | PASS (fixture) | `src/asep/hooks.py`, `src/asep/installer.py`, `docs/redesign/CAPABILITY_MATRIX.md` | `tests/test_hooks.py`, `tests/test_installer.py` | `uv run pytest -q` → 0 | Per-harness matrix recorded; live BLOCKED where noted below (claude/antigravity binaries absent; codex present but no authorized model run). Fixture ≠ live parity |
+| M7 | TINSEL §3 M7; ARCH §11–15 | PASS (deterministic) | packaging + docs + evaluation core | full suite | gates below | Wheel+sdist built; isolated 3.14 venv install smoke pass; live matched evaluation BLOCKED (no authorized budget) → AC-14 EXPERIMENTAL |
 
 ## Acceptance criteria (ARCH §14)
 
 | ID | Requirement | Status | Implementation path | Test node(s) | Command / exit | Evidence / blocker |
 |---|---|---|---|---|---|---|
-| AC-01 | Core imports no harness/SDK/storage/transport | NOT_RUN | `src/asep/core/*` | `tests/test_import_boundary.py` | — | — |
-| AC-02 | Incremental coherent index; stale/delete/rename/unsupported explicit | NOT_RUN | discovery/parsers/storage | `tests/test_indexing.py` | — | — |
-| AC-03 | Exact authorized recovery + historical version; unavailable detected | NOT_RUN | `src/asep/application.py` | `tests/test_recover.py` | — | — |
-| AC-04 | Budget respects constraints, partial signalled, bounded expansion | NOT_RUN | `src/asep/core/context.py` | `tests/test_context.py` | — | — |
-| AC-05 | Tool filter retains status/errors/recovery; unknown bypass | NOT_RUN | `src/asep/core/optimization.py` | `tests/test_tool_filter.py` | — | — |
-| AC-06 | Stable rendering/refs, no stale reuse, no duplicate injection | NOT_RUN | context/optimization | `tests/test_context.py`, `tests/test_tool_filter.py` | — | — |
-| AC-07 | Persistent state + scoped handoff survive restart; no scheduling | NOT_RUN | lifecycle/application | `tests/test_persistence.py`, `tests/test_handoff.py` | — | — |
-| AC-08 | Deterministic default; optional model path off; accounting includes it | NOT_RUN | optimization/evaluation | `tests/test_evaluation.py` | — | Model path: EXPERIMENTAL/off |
-| AC-09 | Denied cross-workspace/ref/path/symlink/secret; injection containment | NOT_RUN | information/discovery/application | `tests/test_security.py` | — | — |
-| AC-10 | Timeout/corruption/concurrency degrade safely; denial never bypassed | NOT_RUN | application/storage/bridge | `tests/test_persistence.py`, `tests/test_opencode_bridge.py` | — | — |
-| AC-11 | Per-adapter fixture/live evidence by version; no assumed parity | NOT_RUN | hooks/installer/doctor | `tests/test_hooks.py` | — | Live: OpenCode probe only; others BLOCKED |
-| AC-12 | Idempotent installer, dry-run, rollback; unrelated config preserved | NOT_RUN | `src/asep/installer.py` | `tests/test_installer.py` | — | — |
-| AC-13 | Provider-aware accounting, failures, missing usage, no double count | NOT_RUN | `src/asep/core/evaluation.py` | `tests/test_evaluation.py` | — | — |
-| AC-14 | Controlled evaluation benefit; otherwise experimental/off | EXPERIMENTAL | `src/asep/core/evaluation.py`, `benchmarks/` | `tests/test_evaluation.py` | — | No authorized live/paid trial: off |
-| AC-15 | Unified Python package; no Rust/governance runtime | NOT_RUN | package | wheel smoke (M7.2) | — | — |
-| AC-16 | Milestone evidence; no placeholder features passed | NOT_RUN | this ledger | — | — | — |
+| AC-01 | Core imports no harness/SDK/storage/transport | PASS | `src/asep/core/*` | `tests/test_import_boundary.py` | mypy/ruff → 0 | AST import scan of all core modules |
+| AC-02 | Incremental coherent index; stale/delete/rename/unsupported explicit | PASS | discovery/parsers/storage publish | `tests/test_indexing.py`, `tests/test_discovery.py`, `tests/test_parsers.py` | pytest → 0 | Spy-parser reuse test; syntax-error/unsupported explicit |
+| AC-03 | Exact authorized recovery + historical version; unavailable detected | PASS | `application.recover`, blob snapshots (opt-in) | `tests/test_recover.py` | pytest → 0 | Non-UTF8 ranges, stale (no data), historical after edit/delete, expired |
+| AC-04 | Budget respects constraints, partial signalled, bounded expansion | PASS | `core/context.py`, expansion | `tests/test_context.py`, `tests/test_core_context.py` | pytest → 0 | Atomic admission; omitted refs; cycles/hop bounds |
+| AC-05 | Tool filter retains status/errors/recovery; unknown bypass | PASS | `core/optimization.py` | `tests/test_core_optimization.py`, `tests/test_hooks.py` | pytest → 0 | pytest/compiler/git fixtures; sensitive/small/unrecoverable pass |
+| AC-06 | Stable rendering/refs, no stale reuse, no duplicate injection | PASS | context render, filter idempotence, bridge dedup | `tests/test_context.py`, `tests/test_core_optimization.py`, `tests/test_opencode_bridge.py` | pytest → 0 | Property tests: rendering stability, span reconstruction |
+| AC-07 | Persistent state + scoped handoff survive restart; no scheduling | PASS | lifecycle/storage/handoff | `tests/test_persistence.py`, `tests/test_handoff.py` | pytest → 0 | Restart/supersession; DeniedError outside scope; no spawn/schedule fields |
+| AC-08 | Deterministic default; optional model path off; accounting includes it | PASS | optimization/evaluation | `tests/test_core_evaluation.py`, `tests/test_core_optimization.py` | pytest → 0 | No model-based path shipped; deterministic filters only |
+| AC-09 | Denied cross-workspace/ref/path/symlink/secret; injection containment | PASS | information/discovery/application | `tests/test_security.py`, `tests/test_core_information.py` | pytest → 0 | Forged refs, symlink escape, secret query, provenance labeling |
+| AC-10 | Timeout/corruption/concurrency degrade safely; denial never bypassed | PASS | application/storage/bridge | `tests/test_persistence.py`, `tests/test_opencode_bridge.py` | pytest → 0 | Bridge timeout → native unchanged; corrupt store reported |
+| AC-11 | Per-adapter fixture/live evidence by version; no assumed parity | PASS (fixture) / BLOCKED (some live) | hooks/installer/`CAPABILITY_MATRIX.md` | `tests/test_hooks.py`, `tests/test_installer.py` | doctor probes → 0 | OpenCode 2.4.5 live load; Codex 0.166.0 version probe; claude/antigravity live BLOCKED (binaries absent) |
+| AC-12 | Idempotent installer, dry-run, rollback; unrelated config preserved | PASS | `src/asep/installer.py` | `tests/test_installer.py`, `tests/test_cli.py` | pytest → 0 | Force+backup, tamper refusal, later user edits preserved |
+| AC-13 | Provider-aware accounting, failures, missing usage, no double count | PASS | `src/asep/core/evaluation.py` | `tests/test_core_evaluation.py` | pytest → 0 | Subset/disjoint semantics, snapshot dedup, missing ≠ 0 |
+| AC-14 | Controlled evaluation benefit; otherwise experimental/off | EXPERIMENTAL | `core/evaluation.py`, `benchmarks/run_offline.py` | `tests/test_evaluation` → `tests/test_core_evaluation.py`, `tests/test_baseline_runner.py` | offline runner → 0 | No authorized live/paid trial. Offline ablation only: estimated tokens, byte ratios 0.24/0.27 on fixtures; explicitly not task-level savings. Optimizations remain off/experimental |
+| AC-15 | Unified Python package; no Rust/governance runtime | PASS | `pyproject.toml`, hatchling, `uv.lock` | wheel smoke (below) | `uv build` → 0 | Wheel+sdist; sdist→wheel build verified; no Rust toolchain needed |
+| AC-16 | Milestone evidence; no placeholder features passed | PASS | this ledger + `CAPABILITY_MATRIX.md` | — | — | Every row above names path + test node + command |
+
+## Final deterministic gates (2026-12-08)
+
+| Command | Exit | Result |
+|---|---|---|
+| `uv sync --locked` | 0 | lockfile consistent |
+| `uv run ruff check .` | 0 | clean |
+| `uv run ruff format --check .` | 0 | clean (45 files) |
+| `uv run mypy --strict src/asep/core` | 0 | clean (6 core files) |
+| `uv run pytest -q` | 0 | 158 passed (CPython 3.12); also 158 passed on CPython 3.14 against the installed wheel |
+| `uv build` | 0 | `dist/asep-1.0.0.tar.gz` + `dist/asep-1.0.0-py3-none-any.whl` (wheel-from-sdist verified) |
+| `uv run asep --help` | 0 | all subcommands listed |
+| isolated wheel smoke (clean 3.14 venv, `/tmp/opencode/asep-wheel-smoke`) | 0 | CLI context/recover, MCP initialize/list/call, packaged bridge resource == installed file, doctor probe |
+| `python3 benchmarks/run_offline.py` | 0 | oracles pass; `token_evidence=estimated-not-measured` |
+| isolated OpenCode load probe (`--standalone debug agents`, isolated HOME) | 0 | `loading plugin .../.opencode/plugins/asep` logged, no error (default and `enabled:true`); no model call made |
 
 ## Rulings
 
-- Ruling 2026-12-08: legacy Rust sources are absent from this workspace (only the
-  spec archive zip). §12 disposition is recorded from ARCHITECTURE §12 without
-  inventing legacy code; selective reuse is reimplemented semantics, not a port.
-  Cost if wrong: a present legacy tree elsewhere would need a fresh inventory diff.
-- Ruling 2026-12-08: Python 3.12 minimum (blueprint default); tested locally on
-  3.12 and 3.14. Cost if wrong: 3.12-only incompatibilities surface in CI matrix.
-- Ruling 2026-12-08: MCP via official `mcp` SDK v2 (`MCPServer`), discovered by
-  probe (`mcp==2.3.0` on CPython 3.12). Cost if wrong: v1 hosts expecting FastMCP
-  naming are unaffected (wire protocol identical; verified by stdio client test).
+- 2026-12-08: legacy Rust sources absent from this workspace (only spec
+  archive zip). §12 disposition recorded from ARCHITECTURE §12 without
+  inventing legacy code; "port" = reimplemented semantics. Cost if wrong:
+  a legacy tree elsewhere would need a fresh inventory diff.
+- 2026-12-08: Python 3.12 minimum (blueprint default); verified on 3.12
+  and 3.14. Cost if wrong: older interpreters unsupported by design.
+- 2026-12-08: MCP via official `mcp` SDK v2 (`MCPServer`, `mcp==2.3.0`
+  locked). SDK v2 ignores unknown tool arguments instead of rejecting the
+  forged `workspace` arg; safety holds because the workspace is bound at
+  launch and results stay in that scope (asserted in `tests/test_mcp.py`).
+- 2026-12-08: tool-result transformation requires a retained original
+  (opt-in snapshot); without it the native result passes through unchanged.
+  Cost: bridge transforms nothing until the user enables snapshots — by design.
+- 2026-12-08: small-original bypass (≤1 KiB) escalates L2/L3 items to full
+  file L4 in context bundles; tool filters pass small output through.
+
+- 2026-12-08 (independent review fix pass): symlinked state/installer paths
+  refused (purge/blob/install writes), blob recovery requires a tracked DB
+  row + re-authorization, sensitive tool output is never snapshotted,
+  republish drops stale relations, pytest counts are never fabricated,
+  compiler notes preserved, git transform only when shorter, non-UTF8
+  context bodies are labeled base64 (exact), unknown-coverage truncation
+  is marked, CLI context exits 2 on blocked/unknown, installer uninstall
+  verifies owned-entry presence, bridge reports honest failure status,
+  core authorization decisions are pure (no FS I/O). Regression coverage:
+  `tests/test_review_fixes.py` plus bridge V1/V2-error harness modes.

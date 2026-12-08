@@ -15,6 +15,19 @@ from asep.core.information import Relation, SourceSpan, SymbolRecord
 PARSER_VERSION = "python-ast-1"
 
 
+def _walk_shallow(node: ast.AST) -> list[ast.AST]:
+    """Walk a function body without descending into nested defs/classes."""
+    found: list[ast.AST] = []
+    stack: list[ast.AST] = list(ast.iter_child_nodes(node))
+    while stack:
+        current = stack.pop()
+        if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        found.append(current)
+        stack.extend(ast.iter_child_nodes(current))
+    return found
+
+
 @dataclass(frozen=True)
 class ParseResult:
     symbols: tuple[SymbolRecord, ...] = ()
@@ -133,8 +146,8 @@ def parse_python(*, relpath: str, ref_id: str, version_digest: str, data: bytes)
                 kind = "method" if in_class else "function"
                 symbol = make_symbol(node, qualified, kind)
                 symbols.append(symbol)
-                # relations from this symbol
-                for sub in ast.walk(node):
+                # relations from this symbol (nested defs blamed on themselves)
+                for sub in _walk_shallow(node):
                     if isinstance(sub, ast.Call):
                         target = None
                         func = sub.func

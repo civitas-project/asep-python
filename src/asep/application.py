@@ -47,6 +47,7 @@ from asep.core.optimization import (
     ExecutionEvidence,
     ExpansionResult,
     expand_dependencies,
+    looks_sensitive,
     transform_tool_output,
 )
 from asep.discovery import (
@@ -299,6 +300,15 @@ class AsepService:
                 )
         return result
 
+    @staticmethod
+    def _encode_body(raw: bytes, encoding: str) -> tuple[str, str]:
+        """Exact body text: strict UTF-8, else labeled base64 (never lossy)."""
+        if encoding == "utf-8" and _is_utf8(raw):
+            return raw.decode("utf-8"), "utf-8"
+        import base64
+
+        return base64.b64encode(raw).decode("ascii"), "bytes-base64"
+
     # -- context ------------------------------------------------------------
     def build_context(
         self,
@@ -311,6 +321,8 @@ class AsepService:
         expand_hops: int = 2,
         max_candidates: int = 64,
     ) -> ContextBundle:
+        if max_candidates < 1 or expand_hops < 0:
+            raise AsepError("max_candidates must be >= 1 and expand_hops >= 0")
         self.index()
         generation, sources, symbols, relations = self.store.load_snapshot()
         source_by_ref = {s.ref_id: s for s in sources}
@@ -497,10 +509,20 @@ class AsepService:
             sufficiency=sufficiency,
             items=final_items,
             omitted=omitted_refs,
-            unknown=tuple(sorted(set(unknown_all))[:100]),
+            unknown=self._cap_unknown(unknown_all),
             budget_tokens=budget_tokens,
             used_estimate_tokens=used,
         )
+
+    @staticmethod
+    def _cap_unknown(unknown_all: list[str]) -> tuple[str, ...]:
+        ordered = sorted(set(unknown_all))
+        cap = 100
+        if len(ordered) <= cap:
+            return tuple(ordered)
+        kept = ordered[: cap - 1]
+        kept.append(f"unknown-truncated:+{len(ordered) - (cap - 1)} more")
+        return tuple(kept)
 
     @staticmethod
     def _symbol_matches(symbol: SymbolRecord, query: str, tokens: list[str]) -> bool:
@@ -559,7 +581,7 @@ class AsepService:
             if key in seen_ref_fidelity:
                 return
             seen_ref_fidelity.add(key)
-            body = data.decode("utf-8", errors="replace")
+            body, body_encoding = self._encode_body(data, source.encoding)
             items.append(
                 BundleItem(
                     ref_id=source.ref_id,
@@ -567,7 +589,7 @@ class AsepService:
                     version_digest=source.version_digest,
                     fidelity=Fidelity.L4,
                     body=body,
-                    encoding=source.encoding,
+                    encoding=body_encoding,
                 )
             )
             mandatory.append(is_mandatory)
@@ -610,9 +632,12 @@ class AsepService:
                 if key in seen_ref_fidelity:
                     continue
                 seen_ref_fidelity.add(key)
+                body_encoding = source.encoding
                 if symbol is not None and symbol.signature_span is not None:
                     sig = symbol.signature_span
-                    body = data[sig.start : sig.end].decode("utf-8", errors="replace")
+                    body, body_encoding = self._encode_body(
+                        data[sig.start : sig.end], source.encoding
+                    )
                     span = sig
                 elif symbol is not None:
                     body = symbol.qualified_name
@@ -628,7 +653,7 @@ class AsepService:
                         fidelity=Fidelity.L1,
                         body=body,
                         span=span,
-                        encoding=source.encoding,
+                        encoding=body_encoding,
                     )
                 )
                 mandatory.append(is_mandatory)
@@ -651,7 +676,7 @@ class AsepService:
                         version_digest=source.version_digest,
                         fidelity=Fidelity.L2,
                         body=body,
-                        encoding=source.encoding,
+                        encoding="utf-8",
                     )
                 )
                 mandatory.append(is_mandatory)
@@ -663,7 +688,9 @@ class AsepService:
                     continue
                 seen_ref_fidelity.add(key)
                 span = symbol.span
-                body = data[span.start : span.end].decode("utf-8", errors="replace")
+                body, body_encoding = self._encode_body(
+                    data[span.start : span.end], source.encoding
+                )
                 items.append(
                     BundleItem(
                         ref_id=source.ref_id,
@@ -672,7 +699,7 @@ class AsepService:
                         fidelity=Fidelity.L3,
                         body=body,
                         span=span,
-                        encoding=source.encoding,
+                        encoding=body_encoding,
                     )
                 )
                 mandatory.append(is_mandatory)
@@ -687,7 +714,9 @@ class AsepService:
                 if key in seen_ref_fidelity:
                     continue
                 seen_ref_fidelity.add(key)
-                body = data[span.start : span.end].decode("utf-8", errors="replace")
+                body, body_encoding = self._encode_body(
+                    data[span.start : span.end], source.encoding
+                )
                 items.append(
                     BundleItem(
                         ref_id=source.ref_id,
@@ -696,7 +725,7 @@ class AsepService:
                         fidelity=Fidelity.L3,
                         body=body,
                         span=span,
-                        encoding=source.encoding,
+                        encoding=body_encoding,
                     )
                 )
                 mandatory.append(is_mandatory)
@@ -730,7 +759,9 @@ class AsepService:
                     seq += 1
                 continue
             for span in merge_spans([it.span for _, it in group if it.span is not None]):
-                body = data[span.start : span.end].decode("utf-8", errors="replace")
+                body, body_encoding = self._encode_body(
+                    data[span.start : span.end], source.encoding
+                )
                 entries.append(
                     (
                         first_pos,
@@ -742,7 +773,7 @@ class AsepService:
                             fidelity=Fidelity.L3,
                             body=body,
                             span=span,
-                            encoding=source.encoding,
+                            encoding=body_encoding,
                         ),
                         group_mandatory,
                     )
@@ -829,6 +860,14 @@ class AsepService:
         target = expected_version or source.version_digest
         from_blob = False
         if expected_version is not None and live_digest != expected_version:
+            if self._blob_denied(expected_version):
+                return RecoverResult(
+                    status="denied",
+                    ref_id=ref,
+                    version_digest=expected_version,
+                    current_digest=live_digest,
+                    diagnostics=("authorization denied for this ref",),
+                )
             blob = self._blob_if_fresh(expected_version)
             if blob is not None:
                 live_data = blob
@@ -869,9 +908,7 @@ class AsepService:
                     diagnostics=("byte range out of bounds",),
                 )
             sliced = live_data[lo:hi]
-            span = SourceSpan(
-                ref_id=ref, version_digest=live_digest, start=lo, end=hi, line_start=0, line_end=0
-            )
+            span = _range_span(ref, live_digest, live_data, lo, hi)
         else:
             sliced = live_data
             span = None
@@ -898,6 +935,13 @@ class AsepService:
         self, ref: str, expected_version: str, *, start: int | None, end: int | None
     ) -> RecoverResult | None:
         """Exact historical bytes from a retained snapshot, else None."""
+        if self._blob_denied(expected_version):
+            return RecoverResult(
+                status="denied",
+                ref_id=ref,
+                version_digest=expected_version,
+                diagnostics=("authorization denied for this ref",),
+            )
         if self._blob_expired(expected_version):
             return RecoverResult(
                 status="expired",
@@ -905,7 +949,7 @@ class AsepService:
                 version_digest=expected_version,
                 diagnostics=("retained snapshot expired",),
             )
-        data = self.store.get_blob(expected_version)
+        data = self._tracked_blob(expected_version)
         if data is None:
             return None
         lo = 0 if start is None else start
@@ -926,11 +970,28 @@ class AsepService:
             current_digest=None,
             historical=True,
             encoding="utf-8" if text is not None else "bytes",
+            span=_range_span(ref, expected_version, data, lo, hi)
+            if (start is not None or end is not None)
+            else None,
             data=sliced,
             text=text,
         )
 
     def _recover_blob(self, digest: str, *, start: int | None, end: int | None) -> RecoverResult:
+        if self._blob_denied(digest):
+            return RecoverResult(
+                status="denied",
+                ref_id=f"blob:{digest}",
+                version_digest=digest,
+                diagnostics=("authorization denied for this ref",),
+            )
+        if self.store.blob_row(digest) is None:
+            return RecoverResult(
+                status="unavailable",
+                ref_id=f"blob:{digest}",
+                version_digest=digest,
+                diagnostics=("untracked snapshot refused",),
+            )
         if self._blob_expired(digest):
             return RecoverResult(
                 status="expired",
@@ -964,18 +1025,34 @@ class AsepService:
             current_digest=digest,
             historical=True,
             encoding="utf-8" if text is not None else "bytes",
+            span=_range_span(f"blob:{digest}", digest, data, lo, hi)
+            if (start is not None or end is not None)
+            else None,
             data=sliced,
             text=text,
         )
 
     def _blob_if_fresh(self, digest: str) -> bytes | None:
-        if self._blob_expired(digest):
+        return self._tracked_blob(digest)
+
+    def _blob_expired(self, digest: str) -> bool:
+        row = self.store.blob_row(digest)
+        return row is not None and row[2] <= self._now()
+
+    def _tracked_blob(self, digest: str) -> bytes | None:
+        """Blob bytes only when tracked in the DB and not expired."""
+        if self.store.blob_row(digest) is None or self._blob_expired(digest):
             return None
         return self.store.get_blob(digest)
 
-    def _blob_expired(self, digest: str) -> bool:
-        expires = self.store.blob_expires_at(digest)
-        return expires is not None and expires <= self._now()
+    def _blob_denied(self, digest: str) -> bool:
+        row = self.store.blob_row(digest)
+        if row is None:
+            return False
+        _ref_id, relpath, _expires = row
+        if relpath == "<tool-output>":
+            return False
+        return self.policy.decide_relpath(relpath) is not Decision.ALLOW
 
     # -- status ---------------------------------------------------------------
     def status(self) -> dict[str, Any]:
@@ -1093,7 +1170,8 @@ class AsepService:
             truncated=bool(payload.get("truncated")),
             command=str(payload.get("command") or ""),
         )
-        snapshot = bool(payload.get("snapshot_original"))
+        # Sensitive content is never persisted, even when snapshots are on.
+        snapshot = bool(payload.get("snapshot_original")) and not looks_sensitive(evidence.output)
         blob_ref = None
         if snapshot:
             digest = self.store.put_blob(
@@ -1176,6 +1254,19 @@ class AsepService:
             "unknown": list(bundle.unknown),
             "text": "\n".join(lines) + "\n",
         }
+
+
+def _range_span(ref_id: str, version: str, data: bytes, lo: int, hi: int) -> SourceSpan:
+    line_start = data[:lo].count(b"\n") + 1
+    line_end = line_start + data[lo:hi].count(b"\n")
+    return SourceSpan(
+        ref_id=ref_id,
+        version_digest=version,
+        start=lo,
+        end=hi,
+        line_start=line_start,
+        line_end=line_end,
+    )
 
 
 def _is_utf8(data: bytes) -> bool:
