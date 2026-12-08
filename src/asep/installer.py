@@ -1,0 +1,520 @@
+"""Project-scoped installer lifecycle and doctor probes (ARCH §9.1).
+
+Dry-run first-class, idempotent, conflict-safe. Only ASEP-owned entries are
+created, updated, or removed; unrelated user configuration is preserved.
+Backups of affected config files live under `<workspace>/.asep/backups/`.
+No global configuration is ever edited.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import shutil
+import subprocess
+from dataclasses import dataclass, field
+from importlib import resources
+from pathlib import Path
+from typing import Any
+
+HARNESSES = ("opencode", "claude-code", "codex", "antigravity")
+_BINARIES: dict[str, tuple[str, ...]] = {
+    "opencode": ("opencode",),
+    "claude-code": ("claude",),
+    "codex": ("codex",),
+    "antigravity": ("antigravity", "agy"),
+}
+
+# Capability records grounded in official docs checked 2026-12-08 and local
+# probes. `fixture` = tested against fixture payloads in this repo's suite;
+# `live` = exercised against the installed runtime without a model call.
+CAPABILITIES: dict[str, list[dict[str, str]]] = {
+    "opencode": [
+        {"operation": "invoke_cli", "surface": "cli", "state": "documented"},
+        {"operation": "mcp_call", "surface": "mcp", "state": "fixture-verified"},
+        {
+            "operation": "replace_tool_result",
+            "surface": "v2-tool-hook-execute.after",
+            "state": "fixture-verified",
+        },
+        {
+            "operation": "before_compaction",
+            "surface": "v2-session-hook-context",
+            "state": "fixture-verified",
+        },
+        {
+            "operation": "add_context",
+            "surface": "v2-session-hook-context",
+            "state": "fixture-verified",
+        },
+    ],
+    "claude-code": [
+        {"operation": "invoke_cli", "surface": "cli", "state": "documented"},
+        {"operation": "mcp_call", "surface": "mcp", "state": "fixture-verified"},
+        {
+            "operation": "replace_tool_result",
+            "surface": "PostToolUse(updatedToolOutput)",
+            "state": "fixture-verified",
+        },
+        {
+            "operation": "add_context",
+            "surface": "SessionStart(additionalContext)",
+            "state": "fixture-verified",
+        },
+        {"operation": "before_compaction", "surface": "PreCompact", "state": "documented"},
+    ],
+    "codex": [
+        {"operation": "invoke_cli", "surface": "cli", "state": "documented"},
+        {"operation": "mcp_call", "surface": "mcp", "state": "fixture-verified"},
+        {"operation": "replace_tool_result", "surface": "PostToolUse", "state": "unsupported"},
+        {
+            "operation": "add_context",
+            "surface": "SessionStart(additionalContext)",
+            "state": "fixture-verified",
+        },
+        {"operation": "before_compaction", "surface": "PreCompact", "state": "documented"},
+    ],
+    "antigravity": [
+        {"operation": "invoke_cli", "surface": "cli", "state": "documented"},
+        {"operation": "mcp_call", "surface": "mcp", "state": "fixture-verified"},
+        {"operation": "replace_tool_result", "surface": "PostToolUse", "state": "unsupported"},
+        {
+            "operation": "add_context",
+            "surface": "SessionStart(injectSteps)",
+            "state": "fixture-verified",
+        },
+    ],
+}
+
+
+class InstallConflictError(RuntimeError):
+    pass
+
+
+@dataclass
+class InstallResult:
+    harness: str
+    action: str  # install | uninstall | dry-run
+    changed: list[str] = field(default_factory=list)
+    conflicts: list[str] = field(default_factory=list)
+    manifest: str | None = None
+    dry_run: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "harness": self.harness,
+            "action": self.action,
+            "changed": self.changed,
+            "conflicts": self.conflicts,
+            "manifest": self.manifest,
+            "dry_run": self.dry_run,
+        }
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _manifest_path(workspace: Path, harness: str) -> Path:
+    return workspace / ".asep" / f"install-manifest-{harness}.json"
+
+
+def _load_manifest(workspace: Path, harness: str) -> dict[str, Any] | None:
+    path = _manifest_path(workspace, harness)
+    if not path.exists():
+        return None
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _save_manifest(workspace: Path, harness: str, manifest: dict[str, Any]) -> Path:
+    path = _manifest_path(workspace, harness)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return path
+
+
+def _backup(workspace: Path, harness: str, target: Path) -> str | None:
+    if not target.exists():
+        return None
+    data = target.read_bytes()
+    backup_dir = workspace / ".asep" / "backups"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    name = f"{harness}-{target.name}.{_sha(data)[:8]}.bak"
+    dest = backup_dir / name
+    if not dest.exists():
+        dest.write_bytes(data)
+    return dest.relative_to(workspace).as_posix()
+
+
+def _bridge_source() -> bytes:
+    try:
+        resource = resources.files("asep._bridges") / "opencode" / "index.ts"
+        if resource.is_file():
+            return resource.read_bytes()
+    except (FileNotFoundError, ModuleNotFoundError, TypeError):
+        pass
+    repo_bridge = Path(__file__).resolve().parents[2] / "bridges" / "opencode" / "index.ts"
+    return repo_bridge.read_bytes()
+
+
+def _hook_command(module_args: list[str]) -> dict[str, Any]:
+    return {
+        "type": "command",
+        "command": "python3",
+        "args": ["-m", "asep", *module_args],
+        "timeout": 5,
+    }
+
+
+# -- OpenCode ------------------------------------------------------------------
+
+
+def _install_opencode(workspace: Path, *, dry_run: bool, force: bool) -> InstallResult:
+    bridge = _bridge_source()
+    dest = workspace / ".opencode" / "plugins" / "asep" / "index.ts"
+    rel = dest.relative_to(workspace).as_posix()
+    manifest = _load_manifest(workspace, "opencode") or {}
+    owned = {entry.get("path"): entry for entry in manifest.get("owned_files", [])}
+    result = InstallResult(
+        harness="opencode", action="dry-run" if dry_run else "install", dry_run=dry_run
+    )
+    if dest.exists():
+        current = dest.read_bytes()
+        if current == bridge:
+            result.changed = []
+            result.manifest = _manifest_path(workspace, "opencode").as_posix()
+            return result
+        entry = owned.get(rel)
+        if (entry is None or entry.get("sha256") != _sha(current)) and not force:
+            result.conflicts.append(f"refusing to overwrite unowned file: {rel}")
+            return result
+    if dry_run:
+        result.changed = [rel]
+        return result
+    backup = _backup(workspace, "opencode", dest) if dest.exists() else None
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(bridge)
+    new_manifest = {
+        "version": 1,
+        "harness": "opencode",
+        "owned_files": [{"path": rel, "sha256": _sha(bridge), "backup": backup}],
+    }
+    path = _save_manifest(workspace, "opencode", new_manifest)
+    result.changed = [rel]
+    result.manifest = path.relative_to(workspace).as_posix()
+    return result
+
+
+def _uninstall_opencode(workspace: Path, *, dry_run: bool) -> InstallResult:
+    dest = workspace / ".opencode" / "plugins" / "asep" / "index.ts"
+    rel = dest.relative_to(workspace).as_posix()
+    manifest = _load_manifest(workspace, "opencode")
+    result = InstallResult(
+        harness="opencode", action="dry-run" if dry_run else "uninstall", dry_run=dry_run
+    )
+    if manifest is None:
+        result.conflicts.append("not installed (no manifest)")
+        return result
+    owned = {e.get("path"): e for e in manifest.get("owned_files", [])}
+    if dest.exists():
+        entry = owned.get(rel)
+        if entry is None or entry.get("sha256") != _sha(dest.read_bytes()):
+            result.conflicts.append(f"owned file changed by user; refusing to remove: {rel}")
+            return result
+        result.changed = [rel]
+    if dry_run:
+        return result
+    if dest.exists():
+        dest.unlink()
+    plugin_dir = dest.parent
+    if plugin_dir.exists() and not any(plugin_dir.iterdir()):
+        plugin_dir.rmdir()
+    _manifest_path(workspace, "opencode").unlink(missing_ok=True)
+    result.manifest = None
+    return result
+
+
+# -- JSON config harnesses ------------------------------------------------------
+
+
+def _claude_entry() -> dict[str, Any]:
+    return {
+        "matcher": "Bash",
+        "hooks": [_hook_command(["hook", "--harness", "claude-code", "--event", "PostToolUse"])],
+    }
+
+
+def _codex_entries() -> dict[str, Any]:
+    return {
+        "SessionStart": [
+            {
+                "matcher": "startup|resume|compact|clear|fork",
+                "hooks": [
+                    {
+                        **_hook_command(["hook", "--harness", "codex", "--event", "SessionStart"]),
+                        "statusMessage": "Loading ASEP checkpoint",
+                        "additionalContextLimit": 2000,
+                    }
+                ],
+            }
+        ],
+        "PostToolUse": [
+            {
+                "matcher": "Bash",
+                "hooks": [_hook_command(["hook", "--harness", "codex", "--event", "PostToolUse"])],
+            }
+        ],
+    }
+
+
+def _antigravity_entry() -> dict[str, Any]:
+    return {
+        "SessionStart": [
+            _hook_command(["hook", "--harness", "antigravity", "--event", "SessionStart"])
+        ],
+        "PostToolUse": [
+            {
+                "matcher": "run_command",
+                "hooks": [
+                    _hook_command(["hook", "--harness", "antigravity", "--event", "PostToolUse"])
+                ],
+            }
+        ],
+    }
+
+
+def _contains_entry(entries: list[Any], entry: Any) -> bool:
+    return any(item == entry for item in entries)
+
+
+def _install_json(workspace: Path, harness: str, *, dry_run: bool, force: bool) -> InstallResult:
+    if harness == "claude-code":
+        target = workspace / ".claude" / "settings.json"
+        rel = target.relative_to(workspace).as_posix()
+        entry = _claude_entry()
+        section = ("hooks", "PostToolUse")
+        entry_is_group = True
+    elif harness == "codex":
+        target = workspace / ".codex" / "hooks.json"
+        rel = target.relative_to(workspace).as_posix()
+        entry = _codex_entries()
+        section = ("hooks", None)
+        entry_is_group = False
+    elif harness == "antigravity":
+        target = workspace / ".agents" / "hooks.json"
+        rel = target.relative_to(workspace).as_posix()
+        entry = _antigravity_entry()
+        section = (None, None)
+        entry_is_group = False
+    else:  # pragma: no cover
+        raise InstallConflictError(f"unknown harness {harness}")
+
+    result = InstallResult(
+        harness=harness, action="dry-run" if dry_run else "install", dry_run=dry_run
+    )
+    existed = target.exists()
+    config: dict[str, Any] = {}
+    if existed:
+        try:
+            config = json.loads(target.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            result.conflicts.append(f"invalid JSON in {rel} ({exc}); refusing to modify")
+            return result
+        if not isinstance(config, dict):
+            result.conflicts.append(f"{rel} is not a JSON object; refusing to modify")
+            return result
+
+    def apply(cfg: dict[str, Any]) -> bool:
+        changed = False
+        if harness == "claude-code":
+            hooks = cfg.setdefault("hooks", {})
+            if not isinstance(hooks, dict):
+                raise InstallConflictError("hooks is not an object")
+            groups = hooks.setdefault("PostToolUse", [])
+            if not isinstance(groups, list):
+                raise InstallConflictError("hooks.PostToolUse is not a list")
+            if not _contains_entry(groups, entry):
+                groups.append(entry)
+                changed = True
+        elif harness == "codex":
+            hooks = cfg.setdefault("hooks", {})
+            cfg.setdefault("description", "ASEP hooks (project-scoped)")
+            if not isinstance(hooks, dict):
+                raise InstallConflictError("hooks is not an object")
+            for event, groups in entry.items():
+                current = hooks.setdefault(event, [])
+                if not isinstance(current, list):
+                    raise InstallConflictError(f"hooks.{event} is not a list")
+                for group in groups:
+                    if not _contains_entry(current, group):
+                        current.append(group)
+                        changed = True
+        else:  # antigravity: top-level hook name "asep"
+            current_hook = cfg.get("asep")
+            if current_hook is None:
+                cfg["asep"] = entry
+                changed = True
+            elif current_hook != entry:
+                if _contains_entry([current_hook], entry):
+                    changed = False
+                else:
+                    # merge per-event lists under our own hook name only
+                    if isinstance(current_hook, dict):
+                        for event, groups in entry.items():
+                            existing = current_hook.setdefault(event, [])
+                            if isinstance(existing, list):
+                                for group in groups:
+                                    if not _contains_entry(existing, group):
+                                        existing.append(group)
+                                        changed = True
+                    else:
+                        raise InstallConflictError("hooks.json 'asep' entry is not an object")
+        _ = (section, entry_is_group)
+        return changed
+
+    try:
+        changed = apply(config)
+    except InstallConflictError as exc:
+        result.conflicts.append(str(exc))
+        return result
+    if not changed:
+        result.changed = []
+        return result
+    result.changed = [rel]
+    if dry_run:
+        return result
+    backup = _backup(workspace, harness, target) if existed else None
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+    manifest = {
+        "version": 1,
+        "harness": harness,
+        "modified_files": [
+            {
+                "path": rel,
+                "sha256_after": _sha(target.read_bytes()),
+                "backup": backup,
+                "created": not existed,
+                "owned_entry": entry,
+            }
+        ],
+    }
+    path = _save_manifest(workspace, harness, manifest)
+    result.manifest = path.relative_to(workspace).as_posix()
+    return result
+
+
+def _remove_entry(config: dict[str, Any], harness: str, entry: Any) -> None:
+    if harness == "claude-code":
+        groups = config.get("hooks", {}).get("PostToolUse", [])
+        if isinstance(groups, list):
+            config["hooks"]["PostToolUse"] = [g for g in groups if g != entry]
+    elif harness == "codex":
+        hooks = config.get("hooks", {})
+        if isinstance(hooks, dict):
+            for event, owned_groups in entry.items():
+                current = hooks.get(event, [])
+                if isinstance(current, list):
+                    hooks[event] = [g for g in current if g not in owned_groups]
+    elif harness == "antigravity":
+        current = config.get("asep")
+        if isinstance(current, dict):
+            for event, owned_groups in entry.items():
+                existing = current.get(event, [])
+                if isinstance(existing, list):
+                    current[event] = [g for g in existing if g not in owned_groups]
+            if all(not v for v in current.values()):
+                config.pop("asep", None)
+
+
+def _uninstall_json(workspace: Path, harness: str, *, dry_run: bool) -> InstallResult:
+    manifest = _load_manifest(workspace, harness)
+    result = InstallResult(
+        harness=harness, action="dry-run" if dry_run else "uninstall", dry_run=dry_run
+    )
+    if manifest is None:
+        result.conflicts.append("not installed (no manifest)")
+        return result
+    for record in manifest.get("modified_files", []):
+        target = workspace / record["path"]
+        rel = record["path"]
+        if not target.exists():
+            continue
+        try:
+            config = json.loads(target.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            result.conflicts.append(f"cannot parse {rel}; leaving it untouched")
+            continue
+        if not isinstance(config, dict):
+            result.conflicts.append(f"{rel} is not an object; leaving it untouched")
+            continue
+        _remove_entry(config, harness, record.get("owned_entry"))
+        result.changed.append(rel)
+        if dry_run:
+            continue
+        # drop now-empty hook containers we may have created
+        hooks = config.get("hooks")
+        if isinstance(hooks, dict):
+            for event in list(hooks):
+                if hooks[event] == []:
+                    hooks.pop(event)
+            if not hooks:
+                config.pop("hooks", None)
+        only_residue = set(config) <= {"description", "hooks"} and not config.get("hooks")
+        if record.get("created") and (not config or only_residue):
+            target.unlink()
+        else:
+            target.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+    if not dry_run and not result.conflicts:
+        _manifest_path(workspace, harness).unlink(missing_ok=True)
+    return result
+
+
+def install_harness(
+    workspace: Path, harness: str, *, dry_run: bool = False, force: bool = False
+) -> InstallResult:
+    workspace = workspace.resolve()
+    if harness not in HARNESSES:
+        raise InstallConflictError(f"unknown harness {harness!r}")
+    if harness == "opencode":
+        return _install_opencode(workspace, dry_run=dry_run, force=force)
+    return _install_json(workspace, harness, dry_run=dry_run, force=force)
+
+
+def uninstall_harness(workspace: Path, harness: str, *, dry_run: bool = False) -> InstallResult:
+    workspace = workspace.resolve()
+    if harness not in HARNESSES:
+        raise InstallConflictError(f"unknown harness {harness!r}")
+    if harness == "opencode":
+        return _uninstall_opencode(workspace, dry_run=dry_run)
+    return _uninstall_json(workspace, harness, dry_run=dry_run)
+
+
+def probe_harness(harness: str) -> dict[str, Any]:
+    """Version probe only: no model call, bounded subprocess, no shell."""
+    binary = None
+    version = None
+    for candidate in _BINARIES.get(harness, ()):
+        found = shutil.which(candidate)
+        if found:
+            binary = found
+            try:
+                proc = subprocess.run(
+                    [found, "--version"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+                out = (proc.stdout or proc.stderr or "").strip().splitlines()
+                version = out[0].strip() if out else None
+            except (OSError, subprocess.TimeoutExpired):
+                version = None
+            break
+    return {
+        "harness": harness,
+        "binary": binary,
+        "version": version,
+        "state": "available" if binary else "unavailable",
+        "capabilities": CAPABILITIES.get(harness, []),
+    }

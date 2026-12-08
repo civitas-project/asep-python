@@ -1,0 +1,1190 @@
+"""Application use cases (ARCH §2): coordinate core, storage, discovery.
+
+The CLI, MCP server, hooks, and bridge all call these use cases so every
+surface shares the same authorization, freshness, and recovery policy.
+"""
+
+from __future__ import annotations
+
+import re
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+from asep.core.context import (
+    BudgetedItem,
+    BundleItem,
+    Candidate,
+    ContextBundle,
+    ContextRequest,
+    Fidelity,
+    OmittedRef,
+    Sufficiency,
+    admit_items,
+    estimate_tokens,
+    merge_spans,
+    rank_candidates,
+    render_text,
+    resolve_fidelity,
+    sufficiency_for,
+)
+from asep.core.information import (
+    AuthorizationPolicy,
+    Decision,
+    Relation,
+    SourceRef,
+    SourceSpan,
+    SymbolRecord,
+    WorkspaceScope,
+    authorization_policy_for,
+    content_digest,
+    make_ref_id,
+)
+from asep.core.lifecycle import Checkpoint, RetentionPolicy, is_expired
+from asep.core.optimization import (
+    ExecutionEvidence,
+    ExpansionResult,
+    expand_dependencies,
+    transform_tool_output,
+)
+from asep.discovery import (
+    DEFAULT_MAX_FILE_BYTES,
+    Skipped,
+    discover,
+    read_stable_bytes,
+)
+from asep.parsers import ParseResult, parse_file
+from asep.storage import CorruptStoreError, ParsedSource, SourceRow, WorkspaceStore
+
+__all__ = ["AsepService", "AsepError", "ConcurrentModificationError", "DeniedError"]
+
+
+class AsepError(RuntimeError):
+    pass
+
+
+class ConcurrentModificationError(AsepError):
+    pass
+
+
+class DeniedError(AsepError):
+    pass
+
+
+@dataclass(frozen=True)
+class IndexReport:
+    generation: int
+    files: int
+    parsed: int
+    reused: int
+    removed: int
+    skipped: tuple[Skipped, ...] = ()
+    diagnostics: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class RecoverResult:
+    status: str  # ok | stale | expired | unavailable | denied | not_found
+    ref_id: str
+    version_digest: str | None = None
+    current_digest: str | None = None
+    historical: bool = False
+    encoding: str | None = None
+    span: SourceSpan | None = None
+    data: bytes | None = None
+    text: str | None = None
+    diagnostics: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        import base64
+
+        return {
+            "status": self.status,
+            "ref": self.ref_id,
+            "version": self.version_digest,
+            "current_version": self.current_digest,
+            "historical": self.historical,
+            "encoding": self.encoding,
+            "span": (
+                {
+                    "start": self.span.start,
+                    "end": self.span.end,
+                    "line_start": self.span.line_start,
+                    "line_end": self.span.line_end,
+                }
+                if self.span
+                else None
+            ),
+            "text": self.text,
+            "content_b64": base64.b64encode(self.data).decode() if self.data is not None else None,
+            "diagnostics": list(self.diagnostics),
+        }
+
+
+_CODE_SUFFIXES = {
+    ".py",
+    ".rs",
+    ".ts",
+    ".js",
+    ".go",
+    "java",
+    ".dart",
+    ".php",
+    ".c",
+    ".h",
+    ".cpp",
+    ".cc",
+}
+_DOC_SUFFIXES = {".md", ".txt", ".rst", ".toml", ".yaml", ".yml", ".json"}
+
+
+def _kind_for(relpath: str) -> str:
+    suffix = PurePosixPath(relpath).suffix.lower()
+    if suffix.lstrip(".") in {"py"} or suffix in _CODE_SUFFIXES:
+        return "code"
+    if suffix in _DOC_SUFFIXES:
+        return "document"
+    return "artifact"
+
+
+ParserFn = Callable[..., ParseResult]
+
+
+class AsepService:
+    def __init__(
+        self,
+        root: Path,
+        *,
+        db_path: Path | None = None,
+        parser_fn: ParserFn = parse_file,
+        retention: RetentionPolicy | None = None,
+        snapshot_blobs: bool = False,
+        max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+        now_fn: Callable[[], float] = time.time,
+    ) -> None:
+        self.root = root.resolve()
+        self.scope = WorkspaceScope.from_root(self.root)
+        self.policy: AuthorizationPolicy = authorization_policy_for(self.root)
+        self.store = WorkspaceStore(self.root, db_path=db_path)
+        self._parser_fn = parser_fn
+        self.retention = retention or RetentionPolicy()
+        self.snapshot_blobs = snapshot_blobs
+        self.max_file_bytes = max_file_bytes
+        self._now = now_fn
+
+    # -- indexing ---------------------------------------------------------
+    def index(
+        self,
+        *,
+        _before_publish: Callable[[], None] | None = None,
+        _inject_failure: bool = False,
+    ) -> IndexReport:
+        discovery = discover(self.root, self.policy, max_file_bytes=self.max_file_bytes)
+        existing = self.store.load_sources()
+        discovered_rels = {f.relpath for f in discovery.files}
+        removed = sorted(set(existing) - discovered_rels)
+
+        changed: list[ParsedSource] = []
+        reused = 0
+        snapshots: list[tuple[bytes, str, str]] = []
+        for found in discovery.files:
+            ref_id = make_ref_id(self.scope.workspace_id, found.relpath)
+            prior = existing.get(found.relpath)
+            if (
+                prior is not None
+                and prior.version_digest == found.digest
+                and prior.ref_id == ref_id
+            ):
+                reused += 1
+                if self.snapshot_blobs:
+                    snapshots.append((found.data, ref_id, found.relpath))
+                continue
+            parsed = self._parser_fn(
+                relpath=found.relpath,
+                ref_id=ref_id,
+                version_digest=found.digest,
+                data=found.data,
+            )
+            changed.append(
+                ParsedSource(
+                    ref_id=ref_id,
+                    relpath=found.relpath,
+                    kind=_kind_for(found.relpath),
+                    version_digest=found.digest,
+                    encoding=found.encoding,
+                    parser_name=parsed.parser_name,
+                    parser_version=parsed.parser_version,
+                    size=len(found.data),
+                    symbols=parsed.symbols,
+                    relations=parsed.relations,
+                )
+            )
+            if self.snapshot_blobs:
+                snapshots.append((found.data, ref_id, found.relpath))
+
+        if _before_publish is not None and changed:
+            _before_publish()
+            changed = self._reverify(changed)
+
+        for data, ref_id, relpath in snapshots:
+            self.store.put_blob(
+                data,
+                ref_id=ref_id,
+                relpath=relpath,
+                expires_at=self._now() + self.retention.snapshot_days * 86_400.0,
+            )
+
+        generation = self.store.publish_index(
+            workspace_id=self.scope.workspace_id,
+            changed=changed,
+            removed_relpaths=removed,
+            _inject_failure=_inject_failure,
+        )
+        return IndexReport(
+            generation=generation,
+            files=len(discovery.files),
+            parsed=len(changed),
+            reused=reused,
+            removed=len(removed),
+            skipped=discovery.skipped,
+            diagnostics=discovery.diagnostics,
+        )
+
+    def _reverify(self, changed: list[ParsedSource]) -> list[ParsedSource]:
+        """Re-check digests before publication; reparse once if a source moved."""
+        result: list[ParsedSource] = []
+        for source in changed:
+            path = self.root / source.relpath
+            try:
+                data = read_stable_bytes(path)
+            except OSError as exc:
+                raise ConcurrentModificationError(
+                    f"source changed during indexing: {source.relpath}"
+                ) from exc
+            digest = content_digest(data)
+            if digest == source.version_digest:
+                result.append(source)
+                continue
+            parsed = self._parser_fn(
+                relpath=source.relpath,
+                ref_id=source.ref_id,
+                version_digest=digest,
+                data=data,
+            )
+            result.append(
+                ParsedSource(
+                    ref_id=source.ref_id,
+                    relpath=source.relpath,
+                    kind=_kind_for(source.relpath),
+                    version_digest=digest,
+                    encoding=source.encoding,
+                    parser_name=parsed.parser_name,
+                    parser_version=parsed.parser_version,
+                    size=len(data),
+                    symbols=parsed.symbols,
+                    relations=parsed.relations,
+                )
+            )
+            try:
+                again = read_stable_bytes(path)
+            except OSError as exc:
+                raise ConcurrentModificationError(
+                    f"source kept changing during indexing: {source.relpath}"
+                ) from exc
+            if content_digest(again) != digest:
+                raise ConcurrentModificationError(
+                    f"source kept changing during indexing: {source.relpath}"
+                )
+        return result
+
+    # -- context ------------------------------------------------------------
+    def build_context(
+        self,
+        *,
+        query: str = "",
+        anchors: tuple[str, ...] = (),
+        fidelity: Fidelity = Fidelity.AUTO,
+        budget_tokens: int | None = None,
+        high_risk: bool = False,
+        expand_hops: int = 2,
+        max_candidates: int = 64,
+    ) -> ContextBundle:
+        self.index()
+        generation, sources, symbols, relations = self.store.load_snapshot()
+        source_by_ref = {s.ref_id: s for s in sources}
+        resolved = resolve_fidelity(fidelity, high_risk=high_risk)
+
+        candidates: dict[str, Candidate] = {}
+        symbol_by_id = {s.symbol_id: s for s in symbols}
+        anchor_symbol_ids: list[str] = []
+        anchors_matched = 0
+
+        def add_candidate(c: Candidate, symbol: SymbolRecord | None) -> None:
+            key = symbol.symbol_id if symbol else f"file:{c.ref_id}"
+            if key not in candidates:
+                candidates[key] = c
+
+        for anchor in anchors:
+            matched = False
+            if anchor in source_by_ref:
+                src = source_by_ref[anchor]
+                add_candidate(Candidate(anchor, src.relpath, src.relpath, "anchor"), None)
+                matched = True
+            for symbol in symbols:
+                short = symbol.qualified_name.rsplit(".", 1)[-1]
+                if symbol.qualified_name == anchor or short == anchor:
+                    add_candidate(
+                        Candidate(
+                            symbol.ref_id,
+                            source_by_ref[symbol.ref_id].relpath,
+                            symbol.qualified_name,
+                            "anchor",
+                            symbol_id=symbol.symbol_id,
+                        ),
+                        symbol,
+                    )
+                    anchor_symbol_ids.append(symbol.symbol_id)
+                    matched = True
+            if matched:
+                anchors_matched += 1
+
+        live_bytes: dict[str, bytes] = {}
+
+        def bytes_for(source: SourceRow) -> bytes | None:
+            if source.ref_id in live_bytes:
+                return live_bytes[source.ref_id]
+            try:
+                path = self.root / source.relpath
+                if path.is_symlink() or not path.is_file():
+                    return None
+                data = read_stable_bytes(path)
+            except OSError:
+                return None
+            if content_digest(data) != source.version_digest:
+                return None  # changed since snapshot; caller revalidates via index()
+            live_bytes[source.ref_id] = data
+            return data
+
+        tokens = [t for t in re.split(r"[^A-Za-z0-9_]+", query.lower()) if t]
+        lexical_counts: dict[str, int] = {}
+        if query:
+            for symbol in symbols:
+                if self._symbol_matches(symbol, query, tokens):
+                    src = source_by_ref[symbol.ref_id]
+                    add_candidate(
+                        Candidate(
+                            symbol.ref_id,
+                            src.relpath,
+                            symbol.qualified_name,
+                            "symbol",
+                            symbol_id=symbol.symbol_id,
+                        ),
+                        symbol,
+                    )
+            for source in sources:
+                data = bytes_for(source)
+                if data is None:
+                    continue
+                text = data.decode("utf-8", errors="replace").lower()
+                count = text.count(query.lower()) if query else 0
+                if tokens:
+                    count += sum(text.count(tok) for tok in tokens if tok not in query.lower())
+                if count:
+                    lexical_counts[source.ref_id] = count
+                    key = f"file:{source.ref_id}"
+                    if key not in candidates:
+                        candidates[key] = Candidate(
+                            source.ref_id,
+                            source.relpath,
+                            source.relpath,
+                            "lexical",
+                            lexical_count=count,
+                        )
+
+        # bounded dependency expansion over resolved symbol relations
+        graph = self._symbol_graph(symbols, relations, source_by_ref)
+        expansion = (
+            expand_dependencies(
+                graph,
+                seeds=tuple(anchor_symbol_ids),
+                max_hops=expand_hops,
+                max_candidates=max_candidates,
+            )
+            if anchor_symbol_ids
+            else ExpansionResult((), (), False)
+        )
+        for symbol_id in expansion.visited:
+            if symbol_id in anchor_symbol_ids:
+                continue
+            symbol = symbol_by_id.get(symbol_id)
+            if symbol is None:
+                continue
+            src = source_by_ref[symbol.ref_id]
+            add_candidate(
+                Candidate(
+                    symbol.ref_id,
+                    src.relpath,
+                    symbol.qualified_name,
+                    "dependency",
+                    symbol_id=symbol.symbol_id,
+                ),
+                symbol,
+            )
+
+        ranked = rank_candidates(list(candidates.values()))[:max_candidates]
+        items, mandatory_flags, unknown = self._materialize(
+            ranked, resolved, query, tokens, source_by_ref, symbol_by_id, bytes_for
+        )
+        for anchor in anchors:
+            if not any(
+                c.match_kind == "anchor" and (c.qualified_name == anchor or c.ref_id == anchor)
+                for c in ranked
+            ):
+                unknown.append(f"unresolved-anchor:{anchor}")
+        items, mandatory_flags = self._merge_l3_items(
+            items, mandatory_flags, source_by_ref, bytes_for
+        )
+
+        budgeted = [
+            BudgetedItem(item_id=str(i), cost=item.cost_estimate, mandatory=mandatory_flags[i])
+            for i, item in enumerate(items)
+        ]
+        admitted, omitted_budget = admit_items(budgeted, budget_tokens=budget_tokens)
+        admitted_idx = {int(b.item_id) for b in admitted}
+        omitted_mandatory = any(budgeted[int(o.item_id)].mandatory for o in omitted_budget)
+        final_items = tuple(item for i, item in enumerate(items) if i in admitted_idx)
+        omitted_refs = tuple(
+            OmittedRef(
+                ref_id=items[int(o.item_id)].ref_id,
+                relpath=items[int(o.item_id)].relpath,
+                reason=o.reason,
+            )
+            for o in omitted_budget
+        )
+        unknown_all = list(unknown)
+        for name in expansion.unresolved:
+            entry = f"unresolved-dependency:{name}"
+            if entry not in unknown_all:
+                unknown_all.append(entry)
+        for relation in relations:
+            if (
+                relation.to_id is None
+                and candidates
+                and (
+                    relation.from_id in symbol_by_id
+                    and symbol_by_id[relation.from_id].symbol_id
+                    in {c.symbol_id for c in ranked if c.symbol_id}
+                )
+            ):
+                entry = f"unresolved-{relation.kind}:{relation.to_name}"
+                if entry not in unknown_all:
+                    unknown_all.append(entry)
+
+        if not anchors and not query:
+            sufficiency = Sufficiency.UNKNOWN
+        else:
+            sufficiency = sufficiency_for(
+                anchors_resolved=(anchors_matched == len(anchors)),
+                mandatory_omitted=omitted_mandatory,
+                any_items=bool(final_items),
+            )
+        used = sum(item.cost_estimate for item in final_items)
+        return ContextBundle(
+            workspace_id=self.scope.workspace_id,
+            generation=generation,
+            sufficiency=sufficiency,
+            items=final_items,
+            omitted=omitted_refs,
+            unknown=tuple(sorted(set(unknown_all))[:100]),
+            budget_tokens=budget_tokens,
+            used_estimate_tokens=used,
+        )
+
+    @staticmethod
+    def _symbol_matches(symbol: SymbolRecord, query: str, tokens: list[str]) -> bool:
+        qualified = symbol.qualified_name.lower()
+        short = qualified.rsplit(".", 1)[-1]
+        if query.lower() in qualified:
+            return True
+        return any(tok == short or tok in qualified for tok in tokens)
+
+    def _symbol_graph(
+        self,
+        symbols: list[SymbolRecord],
+        relations: list[Relation],
+        source_by_ref: dict[str, SourceRow],
+    ) -> dict[str, tuple[str, ...]]:
+        by_qualified: dict[str, list[str]] = {}
+        by_short: dict[str, list[str]] = {}
+        for symbol in symbols:
+            by_qualified.setdefault(symbol.qualified_name, []).append(symbol.symbol_id)
+            by_short.setdefault(symbol.qualified_name.rsplit(".", 1)[-1], []).append(
+                symbol.symbol_id
+            )
+        graph: dict[str, set[str]] = {s.symbol_id: set() for s in symbols}
+        for relation in relations:
+            if relation.kind != "call":
+                continue
+            target = relation.to_id
+            if target is None:
+                exact = by_qualified.get(relation.to_name, [])
+                short = by_short.get(relation.to_name.rsplit(".", 1)[-1], [])
+                pool = exact if exact else short
+                if len(pool) == 1:
+                    target = pool[0]
+            if target and relation.from_id in graph and target != relation.from_id:
+                graph[relation.from_id].add(target)
+        return {k: tuple(sorted(v)) for k, v in graph.items()}
+
+    def _materialize(
+        self,
+        ranked: list[Candidate],
+        fidelity: Fidelity,
+        query: str,
+        tokens: list[str],
+        source_by_ref: dict[str, SourceRow],
+        symbol_by_id: dict[str, SymbolRecord],
+        bytes_for: Callable[[SourceRow], bytes | None],
+    ) -> tuple[list[BundleItem], list[bool], list[str]]:
+        items: list[BundleItem] = []
+        mandatory: list[bool] = []
+        unknown: list[str] = []
+        seen_ref_fidelity: set[tuple[str, str]] = set()
+        symbols = list(symbol_by_id.values())
+
+        def whole_file(source: SourceRow, data: bytes, is_mandatory: bool) -> None:
+            key = (source.ref_id, "whole")
+            if key in seen_ref_fidelity:
+                return
+            seen_ref_fidelity.add(key)
+            body = data.decode("utf-8", errors="replace")
+            items.append(
+                BundleItem(
+                    ref_id=source.ref_id,
+                    relpath=source.relpath,
+                    version_digest=source.version_digest,
+                    fidelity=Fidelity.L4,
+                    body=body,
+                    encoding=source.encoding,
+                )
+            )
+            mandatory.append(is_mandatory)
+
+        for candidate in ranked:
+            source = source_by_ref[candidate.ref_id]
+            is_mandatory = candidate.match_kind == "anchor"
+            if self.policy.decide_relpath(source.relpath) is not Decision.ALLOW:
+                unknown.append(f"denied:{source.relpath}")
+                continue
+            data = bytes_for(source)
+            if data is None:
+                unknown.append(f"unavailable:{source.relpath}")
+                continue
+            symbol = symbol_by_id.get(candidate.symbol_id or "")
+            use_fidelity = fidelity
+            if source.size <= 1024 and use_fidelity in (Fidelity.L2, Fidelity.L3):
+                whole_file(source, data, is_mandatory)  # small-original bypass
+                continue
+            if use_fidelity is Fidelity.L4:
+                whole_file(source, data, is_mandatory)
+                continue
+            if use_fidelity is Fidelity.L0:
+                key = (source.ref_id, "L0")
+                if key not in seen_ref_fidelity:
+                    seen_ref_fidelity.add(key)
+                    items.append(
+                        BundleItem(
+                            ref_id=source.ref_id,
+                            relpath=source.relpath,
+                            version_digest=source.version_digest,
+                            fidelity=Fidelity.L0,
+                            body=f"{source.relpath} ({source.kind}) ref={source.ref_id}",
+                        )
+                    )
+                    mandatory.append(is_mandatory)
+                continue
+            if use_fidelity is Fidelity.L1:
+                key = (candidate.symbol_id or source.ref_id, "L1")
+                if key in seen_ref_fidelity:
+                    continue
+                seen_ref_fidelity.add(key)
+                if symbol is not None and symbol.signature_span is not None:
+                    sig = symbol.signature_span
+                    body = data[sig.start : sig.end].decode("utf-8", errors="replace")
+                    span = sig
+                elif symbol is not None:
+                    body = symbol.qualified_name
+                    span = symbol.span
+                else:
+                    body = source.relpath
+                    span = None
+                items.append(
+                    BundleItem(
+                        ref_id=source.ref_id,
+                        relpath=source.relpath,
+                        version_digest=source.version_digest,
+                        fidelity=Fidelity.L1,
+                        body=body,
+                        span=span,
+                        encoding=source.encoding,
+                    )
+                )
+                mandatory.append(is_mandatory)
+                continue
+            if use_fidelity is Fidelity.L2:
+                key = (source.ref_id, "L2")
+                if key in seen_ref_fidelity:
+                    continue
+                seen_ref_fidelity.add(key)
+                outline = [
+                    f"{s.kind} {s.qualified_name} lines {s.span.line_start}-{s.span.line_end}"
+                    for s in symbols
+                    if s.ref_id == source.ref_id
+                ]
+                body = "\n".join(outline) if outline else source.relpath
+                items.append(
+                    BundleItem(
+                        ref_id=source.ref_id,
+                        relpath=source.relpath,
+                        version_digest=source.version_digest,
+                        fidelity=Fidelity.L2,
+                        body=body,
+                        encoding=source.encoding,
+                    )
+                )
+                mandatory.append(is_mandatory)
+                continue
+            # L3: exact excerpts
+            if symbol is not None:
+                key = (symbol.symbol_id, "L3")
+                if key in seen_ref_fidelity:
+                    continue
+                seen_ref_fidelity.add(key)
+                span = symbol.span
+                body = data[span.start : span.end].decode("utf-8", errors="replace")
+                items.append(
+                    BundleItem(
+                        ref_id=source.ref_id,
+                        relpath=source.relpath,
+                        version_digest=source.version_digest,
+                        fidelity=Fidelity.L3,
+                        body=body,
+                        span=span,
+                        encoding=source.encoding,
+                    )
+                )
+                mandatory.append(is_mandatory)
+                continue
+            # lexical file candidate: exact matching lines, merged
+            spans = self._lexical_line_spans(source, data, query, tokens)
+            if not spans:
+                unknown.append(f"no-match:{source.relpath}")
+                continue
+            for span in merge_spans(spans):
+                key = (f"{source.ref_id}:{span.start}-{span.end}", "L3")
+                if key in seen_ref_fidelity:
+                    continue
+                seen_ref_fidelity.add(key)
+                body = data[span.start : span.end].decode("utf-8", errors="replace")
+                items.append(
+                    BundleItem(
+                        ref_id=source.ref_id,
+                        relpath=source.relpath,
+                        version_digest=source.version_digest,
+                        fidelity=Fidelity.L3,
+                        body=body,
+                        span=span,
+                        encoding=source.encoding,
+                    )
+                )
+                mandatory.append(is_mandatory)
+        return items, mandatory, unknown
+
+    def _merge_l3_items(
+        self,
+        items: list[BundleItem],
+        mandatory: list[bool],
+        source_by_ref: dict[str, SourceRow],
+        bytes_for: Callable[[SourceRow], bytes | None],
+    ) -> tuple[list[BundleItem], list[bool]]:
+        """Merge overlapping L3 spans per ref so no byte range is served twice."""
+        entries: list[tuple[int, int, BundleItem, bool]] = []
+        seq = 0
+        groups: dict[str, list[tuple[int, BundleItem]]] = {}
+        for position, (item, flag) in enumerate(zip(items, mandatory, strict=True)):
+            if item.fidelity is Fidelity.L3 and item.span is not None:
+                groups.setdefault(item.ref_id, []).append((position, item))
+            else:
+                entries.append((position, seq, item, flag))
+                seq += 1
+        for ref_id, group in groups.items():
+            source = source_by_ref[ref_id]
+            data = bytes_for(source)
+            first_pos = min(pos for pos, _ in group)
+            group_mandatory = any(mandatory[pos] for pos, _ in group)
+            if data is None:
+                for pos, item in group:
+                    entries.append((pos, seq, item, mandatory[pos]))
+                    seq += 1
+                continue
+            for span in merge_spans([it.span for _, it in group if it.span is not None]):
+                body = data[span.start : span.end].decode("utf-8", errors="replace")
+                entries.append(
+                    (
+                        first_pos,
+                        seq,
+                        BundleItem(
+                            ref_id=ref_id,
+                            relpath=source.relpath,
+                            version_digest=source.version_digest,
+                            fidelity=Fidelity.L3,
+                            body=body,
+                            span=span,
+                            encoding=source.encoding,
+                        ),
+                        group_mandatory,
+                    )
+                )
+                seq += 1
+        entries.sort(key=lambda e: (e[0], e[1]))
+        return [e[2] for e in entries], [e[3] for e in entries]
+
+    @staticmethod
+    def _lexical_line_spans(
+        source: SourceRow, data: bytes, query: str, tokens: list[str]
+    ) -> list[SourceSpan]:
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            text = data.decode("utf-8", errors="replace")
+        needles = [query.lower()] if query else []
+        needles += [t for t in tokens if t not in needles]
+        spans: list[SourceSpan] = []
+        offset = 0
+        raw_lines = data.splitlines(keepends=True)
+        line_no = 1
+        for raw in raw_lines:
+            line_text = raw.decode("utf-8", errors="replace").lower()
+            if any(needle and needle in line_text for needle in needles):
+                spans.append(
+                    SourceSpan(
+                        ref_id=source.ref_id,
+                        version_digest=source.version_digest,
+                        start=offset,
+                        end=offset + len(raw),
+                        line_start=line_no,
+                        line_end=line_no,
+                    )
+                )
+            offset += len(raw)
+            line_no += 1
+        _ = text
+        return spans
+
+    # -- recovery -----------------------------------------------------------
+    def recover(
+        self,
+        ref: str,
+        *,
+        expected_version: str | None = None,
+        start: int | None = None,
+        end: int | None = None,
+    ) -> RecoverResult:
+        if ref.startswith("blob:"):
+            return self._recover_blob(ref[5:], start=start, end=end)
+        # Look up before re-indexing: a deleted source may still be recoverable
+        # from an authorized retained snapshot at the expected version.
+        _, sources, _, _ = self.store.load_snapshot()
+        source = next((s for s in sources if s.ref_id == ref), None)
+        if source is None:
+            self.index()
+            _, sources, _, _ = self.store.load_snapshot()
+            source = next((s for s in sources if s.ref_id == ref), None)
+        if source is None:
+            if expected_version is not None:
+                blob_result = self._historical_or_status(
+                    ref, expected_version, start=start, end=end
+                )
+                if blob_result is not None:
+                    return blob_result
+            return RecoverResult(status="not_found", ref_id=ref)
+        if self.policy.decide_relpath(source.relpath) is not Decision.ALLOW:
+            return RecoverResult(
+                status="denied",
+                ref_id=ref,
+                version_digest=source.version_digest,
+                diagnostics=("authorization denied for this ref",),
+            )
+        path = self.root / source.relpath
+        live_digest: str | None = None
+        live_data: bytes | None = None
+        if path.is_file() and not path.is_symlink():
+            try:
+                live_data = read_stable_bytes(path)
+                live_digest = content_digest(live_data)
+            except OSError:
+                live_data = None
+        target = expected_version or source.version_digest
+        from_blob = False
+        if expected_version is not None and live_digest != expected_version:
+            blob = self._blob_if_fresh(expected_version)
+            if blob is not None:
+                live_data = blob
+                live_digest = expected_version
+                from_blob = True
+            elif self._blob_expired(expected_version):
+                return RecoverResult(
+                    status="expired",
+                    ref_id=ref,
+                    version_digest=expected_version,
+                    current_digest=live_digest,
+                    diagnostics=("retained snapshot expired",),
+                )
+            else:
+                return RecoverResult(
+                    status="stale" if live_digest is not None else "unavailable",
+                    ref_id=ref,
+                    version_digest=expected_version,
+                    current_digest=live_digest,
+                    diagnostics=("version changed; exact historical bytes unavailable",),
+                )
+        if live_data is None or live_digest is None:
+            return RecoverResult(
+                status="unavailable",
+                ref_id=ref,
+                version_digest=target,
+                diagnostics=("source missing or changed during read",),
+            )
+        if start is not None or end is not None:
+            lo = 0 if start is None else start
+            hi = len(live_data) if end is None else end
+            if lo < 0 or hi < lo or hi > len(live_data):
+                return RecoverResult(
+                    status="unavailable",
+                    ref_id=ref,
+                    version_digest=live_digest,
+                    current_digest=live_digest,
+                    diagnostics=("byte range out of bounds",),
+                )
+            sliced = live_data[lo:hi]
+            span = SourceSpan(
+                ref_id=ref, version_digest=live_digest, start=lo, end=hi, line_start=0, line_end=0
+            )
+        else:
+            sliced = live_data
+            span = None
+            lo = 0
+        encoding = source.encoding if not from_blob else "bytes"
+        text: str | None = None
+        if encoding == "utf-8":
+            text = sliced.decode("utf-8", errors="strict") if _is_utf8(sliced) else None
+            if text is None:
+                encoding = "bytes"
+        return RecoverResult(
+            status="ok",
+            ref_id=ref,
+            version_digest=live_digest,
+            current_digest=live_digest,
+            historical=from_blob,
+            encoding=encoding,
+            span=span,
+            data=sliced,
+            text=text,
+        )
+
+    def _historical_or_status(
+        self, ref: str, expected_version: str, *, start: int | None, end: int | None
+    ) -> RecoverResult | None:
+        """Exact historical bytes from a retained snapshot, else None."""
+        if self._blob_expired(expected_version):
+            return RecoverResult(
+                status="expired",
+                ref_id=ref,
+                version_digest=expected_version,
+                diagnostics=("retained snapshot expired",),
+            )
+        data = self.store.get_blob(expected_version)
+        if data is None:
+            return None
+        lo = 0 if start is None else start
+        hi = len(data) if end is None else end
+        if lo < 0 or hi < lo or hi > len(data):
+            return RecoverResult(
+                status="unavailable",
+                ref_id=ref,
+                version_digest=expected_version,
+                diagnostics=("byte range out of bounds",),
+            )
+        sliced = data[lo:hi]
+        text = sliced.decode("utf-8") if _is_utf8(sliced) else None
+        return RecoverResult(
+            status="ok",
+            ref_id=ref,
+            version_digest=expected_version,
+            current_digest=None,
+            historical=True,
+            encoding="utf-8" if text is not None else "bytes",
+            data=sliced,
+            text=text,
+        )
+
+    def _recover_blob(self, digest: str, *, start: int | None, end: int | None) -> RecoverResult:
+        if self._blob_expired(digest):
+            return RecoverResult(
+                status="expired",
+                ref_id=f"blob:{digest}",
+                version_digest=digest,
+                diagnostics=("retained snapshot expired",),
+            )
+        data = self.store.get_blob(digest)
+        if data is None:
+            return RecoverResult(
+                status="unavailable",
+                ref_id=f"blob:{digest}",
+                version_digest=digest,
+                diagnostics=("snapshot missing or corrupt",),
+            )
+        lo = 0 if start is None else start
+        hi = len(data) if end is None else end
+        if lo < 0 or hi < lo or hi > len(data):
+            return RecoverResult(
+                status="unavailable",
+                ref_id=f"blob:{digest}",
+                version_digest=digest,
+                diagnostics=("byte range out of bounds",),
+            )
+        sliced = data[lo:hi]
+        text = sliced.decode("utf-8") if _is_utf8(sliced) else None
+        return RecoverResult(
+            status="ok",
+            ref_id=f"blob:{digest}",
+            version_digest=digest,
+            current_digest=digest,
+            historical=True,
+            encoding="utf-8" if text is not None else "bytes",
+            data=sliced,
+            text=text,
+        )
+
+    def _blob_if_fresh(self, digest: str) -> bytes | None:
+        if self._blob_expired(digest):
+            return None
+        return self.store.get_blob(digest)
+
+    def _blob_expired(self, digest: str) -> bool:
+        expires = self.store.blob_expires_at(digest)
+        return expires is not None and expires <= self._now()
+
+    # -- status ---------------------------------------------------------------
+    def status(self) -> dict[str, Any]:
+        base: dict[str, Any] = {
+            "workspace_id": self.scope.workspace_id,
+            "root": str(self.root),
+            "policy_version": self.policy.policy_version,
+            "generation": 0,
+            "sources": 0,
+            "symbols": 0,
+            "refs": [],
+            "store": "ok",
+        }
+        try:
+            if not self.store.integrity_ok():
+                base["store"] = "corrupt"
+                return base
+            generation, sources, symbols, _ = self.store.load_snapshot()
+            base.update(
+                generation=generation,
+                sources=len(sources),
+                symbols=len(symbols),
+                refs=[s.ref_id for s in sorted(sources, key=lambda s: s.relpath)],
+                blobs=len(self.store.list_blobs()),
+            )
+            latest = self.store.latest_checkpoint(None)
+            base["latest_checkpoint_seq"] = latest.seq if latest else None
+        except CorruptStoreError:
+            base["store"] = "corrupt"
+        return base
+
+    def source_ref(self, relpath: str) -> SourceRef | None:
+        _, sources, _, _ = self.store.load_snapshot()
+        for source in sources:
+            if source.relpath == relpath:
+                return SourceRef(
+                    ref_id=source.ref_id,
+                    workspace_id=source.workspace_id,
+                    relpath=source.relpath,
+                    kind=source.kind,
+                    version_digest=source.version_digest,
+                    encoding=source.encoding,
+                )
+        return None
+
+    # -- checkpoints ------------------------------------------------------------
+    def save_checkpoint(self, checkpoint: Checkpoint) -> int:
+        return self.store.save_checkpoint(checkpoint)
+
+    def restore_checkpoint(self, task_id: str | None = None) -> Checkpoint | None:
+        latest = self.store.latest_checkpoint(task_id)
+        if latest is None:
+            return None
+        if is_expired(latest, now=self._now(), policy=self.retention):
+            return None
+        return latest
+
+    def checkpoint_freshness(self, checkpoint: Checkpoint) -> list[str]:
+        """Refs whose recorded version no longer matches the live source."""
+        stale: list[str] = []
+        _, sources, _, _ = self.store.load_snapshot()
+        digest_by_ref = {s.ref_id: s for s in sources}
+        for ref_id, recorded in checkpoint.changed_refs:
+            source = digest_by_ref.get(ref_id)
+            live: str | None = None
+            if source is not None:
+                path = self.root / source.relpath
+                if path.is_file() and not path.is_symlink():
+                    try:
+                        live = content_digest(read_stable_bytes(path))
+                    except OSError:
+                        live = None
+            if live != recorded:
+                stale.append(ref_id)
+        return stale
+
+    def checkpoint_text(self) -> str | None:
+        checkpoint = self.restore_checkpoint(None)
+        if checkpoint is None:
+            return None
+        stale = self.checkpoint_freshness(checkpoint)
+        lines = [
+            f"asep-checkpoint seq={checkpoint.seq} task={checkpoint.task_id}",
+            f"objective: {checkpoint.objective}",
+        ]
+        lines += [f"constraint: {c}" for c in checkpoint.constraints]
+        lines += [f"decision: {d}" for d in checkpoint.decisions]
+        lines += [f"pending: {p}" for p in checkpoint.pending]
+        lines += [f"failure: {f}" for f in checkpoint.failures]
+        if checkpoint.next_step:
+            lines.append(f"next: {checkpoint.next_step}")
+        if stale:
+            lines.append("stale-refs: " + ", ".join(stale))
+        return "\n".join(lines)
+
+    def purge_expired(self, *, now: float | None = None) -> dict[str, int]:
+        moment = self._now() if now is None else now
+        cutoff = moment - self.retention.checkpoint_days * 86_400.0
+        return self.store.purge_expired(now=moment, checkpoint_cutoff=cutoff)
+
+    def purge_all(self) -> None:
+        self.store.clear_all()
+
+    # -- tool-output filtering ---------------------------------------------------
+    def filter_tool_output(self, payload: dict[str, Any]) -> dict[str, Any]:
+        evidence = ExecutionEvidence(
+            tool=str(payload.get("tool") or "unknown"),
+            output=str(payload.get("output") or ""),
+            exit_code=payload.get("exit_code")
+            if isinstance(payload.get("exit_code"), int)
+            else None,
+            signal=payload.get("signal") if isinstance(payload.get("signal"), int) else None,
+            status=str(payload["status"]) if isinstance(payload.get("status"), str) else None,
+            attempt_id=str(payload.get("attempt_id") or ""),
+            truncated=bool(payload.get("truncated")),
+            command=str(payload.get("command") or ""),
+        )
+        snapshot = bool(payload.get("snapshot_original"))
+        blob_ref = None
+        if snapshot:
+            digest = self.store.put_blob(
+                evidence.output.encode("utf-8"),
+                ref_id="tool-output",
+                relpath="<tool-output>",
+                expires_at=self._now() + self.retention.snapshot_days * 86_400.0,
+            )
+            blob_ref = digest
+        result = transform_tool_output(evidence, recoverable=snapshot)
+        output = result.output
+        if result.action == "transform" and blob_ref:
+            output = output.rstrip("\n") + (
+                f"\nOriginal authorized output: ref=blob:{blob_ref}; retained version={blob_ref}\n"
+            )
+        return {
+            "action": result.action,
+            "output": output,
+            "format": result.format,
+            "omitted_lines": result.omitted_lines,
+            "diagnostics": list(result.diagnostics),
+            "recover_ref": f"blob:{blob_ref}" if blob_ref else None,
+        }
+
+    # -- handoff -------------------------------------------------------------------
+    def build_handoff(
+        self,
+        *,
+        objective: str,
+        recipient_root: Path,
+        query: str = "",
+        anchors: tuple[str, ...] = (),
+        budget_tokens: int | None = None,
+    ) -> dict[str, Any]:
+        if not objective.strip():
+            raise AsepError("handoff objective is required")
+        recipient = recipient_root.resolve()
+        try:
+            recipient.relative_to(self.root)
+        except ValueError as exc:
+            raise DeniedError("recipient root is outside the authorized workspace") from exc
+        bundle = self.build_context(query=query, anchors=anchors, budget_tokens=budget_tokens)
+        # Scope the transfer: only evidence under the recipient's root.
+        scope_prefix = recipient.relative_to(self.root).as_posix()
+        scoped_items = [
+            item
+            for item in bundle.items
+            if scope_prefix in ("", ".")
+            or item.relpath == scope_prefix
+            or item.relpath.startswith(scope_prefix + "/")
+        ]
+        refs = [
+            {
+                "ref": item.ref_id,
+                "version": item.version_digest,
+                "relpath": item.relpath,
+                "fidelity": item.fidelity.value,
+            }
+            for item in scoped_items
+        ]
+        lines = [
+            f"asep-handoff objective: {objective}",
+            f"recipient-scope: {recipient.relative_to(self.root).as_posix() or '.'}",
+            f"sufficiency: {bundle.sufficiency.value}",
+        ]
+        checkpoint_text = self.checkpoint_text()
+        if checkpoint_text:
+            lines.append(checkpoint_text)
+        for entry in refs:
+            lines.append(
+                f"evidence: {entry['relpath']} ref={entry['ref']} "
+                f"version={entry['version'][:12]} fidelity={entry['fidelity']}"
+            )
+        for unknown in bundle.unknown:
+            lines.append(f"unknown: {unknown}")
+        return {
+            "objective": objective,
+            "sufficiency": bundle.sufficiency.value,
+            "refs": refs,
+            "unknown": list(bundle.unknown),
+            "text": "\n".join(lines) + "\n",
+        }
+
+
+def _is_utf8(data: bytes) -> bool:
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
+# Re-exported for callers that only need the estimate helper via application.
+__all__ += ["estimate_tokens", "render_text", "ContextRequest"]
