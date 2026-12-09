@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import importlib.util
 import json
-import os
 import shutil
 import subprocess
 import sys
@@ -43,8 +42,11 @@ def _run(
     home: Path,
     env_extra: dict[str, str] | None = None,
     stdin: str | None = None,
+    read_only: tuple[Path, ...] = (),
 ) -> subprocess.CompletedProcess[str]:
-    argv = ev._sandbox_argv(command, workspace=workspace, home=home, read_only=(REPO,))
+    # Same mounts and environment policy as live execution: no repository
+    # bind and no source-tree PYTHONPATH workaround (S06).
+    argv = ev._sandbox_argv(command, workspace=workspace, home=home, read_only=read_only)
     return subprocess.run(
         argv,
         cwd=workspace,
@@ -57,10 +59,7 @@ def _run(
 
 
 def _python_env() -> dict[str, str]:
-    return {
-        "PYTHONPATH": os.pathsep.join([str(REPO / "src"), ev._site_packages()]),
-        "PYTHONDONTWRITEBYTECODE": "1",
-    }
+    return {"PYTHONDONTWRITEBYTECODE": "1"}
 
 
 @pytest.fixture
@@ -178,6 +177,74 @@ print("recovery-ok", src.ref_id, first.status, old.status)
     )
     assert result.returncode == 0, result.stderr
     assert "recovery-ok" in result.stdout
+
+
+BRIDGE_HARNESS = """
+const ws = process.argv[2];
+const python = process.argv[3];
+const bridge = (await import("./bridge/index.ts")).default;
+const registered = [];
+const ctx = {
+  options: { enabled: true, pythonCommand: python, snapshotOriginal: true, timeoutMs: 15000 },
+  location: { directory: ws },
+  tool: {
+    hook: async (name, fn) => {
+      registered.push({ name, fn });
+      return { dispose: async () => {} };
+    },
+  },
+  session: { hook: async () => ({ dispose: async () => {} }) },
+};
+await bridge.setup(ctx);
+const hook = registered.find((r) => r.name === "execute.after");
+const event = { status: "completed", tool: "bash", result: process.env.ASEP_TEST_OUTPUT };
+await hook.fn(event);
+console.log(JSON.stringify({
+  prefix: String(event.result).slice(0, 20),
+  has_failure: String(event.result).includes("test_alloc"),
+}));
+"""
+
+
+def test_bridge_transforms_tool_output_inside_sandbox(
+    sandbox_dirs: tuple[Path, Path],
+) -> None:
+    """Bridge operation, not just plugin loading: a real transform + recovery."""
+    root, home = sandbox_dirs
+    bun = shutil.which("bun")
+    if bun is None:
+        pytest.skip("bun runtime required to execute the bridge fixture")
+    bun_exe = str(Path(bun).resolve())
+    project = root / "project"
+    project.mkdir()
+    ev.install_asep_arm(project)
+    work = project / "fixture"
+    (work / "bridge").mkdir(parents=True)
+    shutil.copyfile(
+        project / ".opencode" / "plugins" / "asep" / "index.ts",
+        work / "bridge" / "index.ts",
+    )
+    (work / "harness.ts").write_text(BRIDGE_HARNESS, encoding="utf-8")
+    output = (
+        "tests/test_pad.py .....\n" * 40
+        + "FAILED tests/test_a.py::test_alloc - assert 112 == 128\n"
+        + "E       assert 112 == 128\n"
+        + "========================= 1 failed, 3 passed in 0.42s =========================\n"
+    )
+    result = _run(
+        [bun_exe, str(work / "harness.ts"), str(project), sys.executable],
+        workspace=project,
+        home=home,
+        env_extra={
+            "ASEP_TEST_OUTPUT": output,
+            "PATH": f"{Path(bun_exe).parent}:{ev.SANDBOX_PATH}",
+        },
+        read_only=(Path(bun_exe).parent.parent,),
+    )
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout.strip().splitlines()[-1])
+    assert payload["prefix"].startswith("asep-filtered:")
+    assert payload["has_failure"] is True
 
 
 def test_project_bridge_loads_only_in_the_asep_arm(sandbox_dirs: tuple[Path, Path]) -> None:

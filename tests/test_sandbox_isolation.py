@@ -24,6 +24,8 @@ ev = importlib.util.module_from_spec(_spec)
 sys.modules[_spec.name] = ev
 _spec.loader.exec_module(ev)
 
+PILOT = REPO / "benchmarks" / "pilot.toml"
+
 REQUIRED_GUARANTEES = {
     "host_home_hidden",
     "host_tmp_private",
@@ -283,6 +285,80 @@ def test_real_bwrap_probes_validate_this_host() -> None:
     evidence = ev._isolation_evidence()
     assert evidence["available"] is True
     assert evidence["validated"] is True, evidence
+
+
+# -- S07: readiness is bound to runtime acceptance ---------------------------
+
+
+def _ready_report(runtime: dict[str, bool | None]) -> dict:
+    cfg = ev.load_pilot_config(PILOT)
+    return ev.pilot_readiness(
+        cfg,
+        harness_version="opencode v2.4.5",
+        available_models=[cfg.model],
+        opencode_available=True,
+        dry_run=True,
+        isolation=_validated_isolation(),
+        runtime=runtime,
+    )
+
+
+def test_s07_runtime_probe_failure_blocks_readiness() -> None:
+    report = _ready_report({"bridge_operation": False})
+    assert report["pilot_state"] == "BLOCKED_BY_ENVIRONMENT"
+    assert report["stages"]["runtime"]["state"] == "failed"
+    assert any(blocker["id"] == "runtime_unvalidated" for blocker in report["blockers"])
+
+
+def test_s07_skipped_runtime_probe_is_never_pass() -> None:
+    report = _ready_report({"bridge_operation": None})
+    assert report["stages"]["runtime"]["state"] == "unknown"
+    assert report["pilot_state"] == "BLOCKED_BY_ENVIRONMENT"
+
+
+def test_s07_runtime_validation_cache_is_keyed_by_policy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[int] = []
+    monkeypatch.setattr(ev, "_runtime_evidence", lambda: calls.append(1) or {"probe": True})
+    ev._cached_runtime_validation.cache_clear()
+    ev._cached_runtime_validation(("a",))
+    ev._cached_runtime_validation(("a",))
+    ev._cached_runtime_validation(("b",))
+    assert len(calls) == 2
+
+
+def test_s07_shared_network_requires_operator_acceptance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = ev.load_pilot_config(PILOT)
+    monkeypatch.setenv("ASEP_LIVE_EVAL", "1")
+    monkeypatch.delenv("ASEP_ACCEPT_SHARED_NETWORK", raising=False)
+    monkeypatch.setattr(ev, "_probe_harness_version", lambda: "opencode v2.4.5")
+    monkeypatch.setattr(ev, "_available_models", lambda: [cfg.model])
+    monkeypatch.setattr(
+        ev,
+        "_isolation_evidence",
+        lambda: {**_validated_isolation(), "network": "shared: probe"},
+    )
+    monkeypatch.setattr(ev, "_cached_runtime_validation", lambda signature: {"probe": True})
+    monkeypatch.setattr(ev, "_execute_schedule", lambda *args, **kwargs: ev.ScheduleOutcome())
+    monkeypatch.setattr(ev, "_emit", lambda payload, out: None)
+    assert ev.main(["--pilot", str(PILOT)]) == 2
+    monkeypatch.setenv("ASEP_ACCEPT_SHARED_NETWORK", "1")
+    assert ev.main(["--pilot", str(PILOT)]) == 0
+
+
+@pytest.mark.skipif(
+    shutil.which("bwrap") is None
+    or shutil.which("opencode") is None
+    or shutil.which("bun") is None,
+    reason="bubblewrap, opencode and bun are required for real runtime probes",
+)
+def test_s07_runtime_evidence_passes_this_host() -> None:
+    results = ev._runtime_evidence()
+    assert results
+    assert all(value is True for value in results.values()), results
 
 
 # -- S03: correctness oracles execute inside the sandbox ---------------------

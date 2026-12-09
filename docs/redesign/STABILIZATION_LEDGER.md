@@ -383,3 +383,47 @@ isolation is claimed.
 **READY_FOR_AUTHORIZED_PILOT** (execution environment verified; live
 measurements still unauthorized and unqualified). AC-14 stays
 **EXPERIMENTAL**.
+
+## Runtime equivalence and acceptance (S06–S07, 2026-12-09, baseline `0208f27`)
+
+| ID | Status | Root cause / scope | Fix | Regression evidence |
+|---|---|---|---|---|
+| S06 | RESOLVED | Smoke tests bound the repository and injected source-tree `PYTHONPATH`, a more permissive environment than live execution; the venv interpreter was resolved to the base interpreter, dropping the editable install | Smoke uses the same mounts and env policy as live; absolute interpreter paths are preserved; the interpreter root and the editable package directory are exposed read-only; runtime probes now cover real context delivery, tool filtering, exact recovery, bridge transformation and arm separation | Real probes: bridge transforms output (`asep-filtered:`) and recovery works; native arm loads no ASEP plugin; CLI/context/status pass with no repository bind |
+| S07 | RESOLVED | Readiness was not bound to runtime probe success; evidence had no runtime policy in its identity; shared network required no operator acceptance | `_runtime_evidence()` probes are mandatory; `_sandbox_signature()` includes runtime/environment policy; cached validation is keyed by that signature; skipped/`None` probes are never PASS; shared network requires `ASEP_ACCEPT_SHARED_NETWORK=1` in addition to independent `ASEP_LIVE_EVAL=1` authorization | Runtime failure and skipped-probe tests block readiness (RED before the binding); cache-key test (RED); shared-network refusal then acceptance test; all 8 real probes pass on this host |
+
+### Effective runtime validation (actual)
+
+`harness_version`, `python_runtime`, `asep_cli`, `context_delivery`,
+`tool_filter`, `recovery`, `bridge_operation`, `arm_separation` → **all
+true**. Isolation `state=validated`, `complete=false` (network shared).
+
+### Remaining isolation limitations
+
+- Network egress is shared; an approved filtering proxy is required for a
+  strict allowlist.
+- Model request success is still unverified (listing only); `cache.write`
+  accounting is UNKNOWN; complete provider usage is unverified until live
+  runs.
+- Pilot scale is not qualification.
+
+### Gates (actuals)
+
+- `uv sync --locked` → 0; `ruff check .` → 0; `ruff format --check .` → 0
+  (74 files); `mypy --strict src/asep` → 0 (16 files).
+- `pytest --cov=asep --cov-branch` → **453 passed**, branch coverage **79%**.
+- `pip-audit` → 0; `uv build` → 0 (sdist + wheel).
+- Pilot dry run → 0, scope `pilot`, 12 planned pairs / 24 runs,
+  `ac14=EXPERIMENTAL`.
+- Readiness report → 0, `pilot_state=READY_FOR_AUTHORIZED_PILOT`,
+  `runtime=validated`; only blocker `live_evaluation_not_authorized`.
+
+### Authorized pilot command and limits
+
+`ASEP_LIVE_EVAL=1 ASEP_ACCEPT_SHARED_NETWORK=1 uv run python benchmarks/eval_paired.py --pilot benchmarks/pilot.toml`
+
+Limits: 280 s per run (hard), 36 trials (hard), 7,200 s wall (hard between
+runs, overshoot up to one timeout), 2,000,000 tokens (soft threshold,
+overshoot by one run). Schedule: 3 trials × 4 tasks = 12 matched pairs /
+24 runs, seed 20261208.
+
+Verdict: **READY_FOR_AUTHORIZED_PILOT**. AC-14 remains **EXPERIMENTAL**.

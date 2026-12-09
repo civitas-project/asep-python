@@ -40,6 +40,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
+import asep  # noqa: E402
 from asep.core.evaluation import (  # noqa: E402
     UsageEvent,
     aggregate_attempts,
@@ -1087,6 +1088,7 @@ def pilot_readiness(
     dry_run: bool | None = None,
     dry_run_detail: str = "",
     isolation: dict[str, object] | None = None,
+    runtime: dict[str, bool | None] | None = None,
 ) -> dict[str, Any]:
     """Machine-readable pilot readiness: readiness is not qualification.
 
@@ -1120,6 +1122,16 @@ def pilot_readiness(
     else:
         model_state = "unavailable"
     dry_state = "passed" if dry_run is True else ("failed" if dry_run is False else "not-run")
+    runtime_validated: bool | None = None
+    if runtime is not None:
+        runtime_validated = bool(runtime) and all(v is True for v in runtime.values())
+        runtime_state = (
+            "validated"
+            if runtime_validated
+            else ("failed" if any(v is False for v in runtime.values()) else "unknown")
+        )
+    else:
+        runtime_state = "not-evaluated"
 
     blockers: list[dict[str, Any]] = [
         {"id": "capability", "external": False, "detail": problem} for problem in problems
@@ -1133,6 +1145,18 @@ def pilot_readiness(
                     f"{isolation.get('facility')} {isolation.get('version') or ''}".strip()
                     + " is available but not validated for live model runs; "
                     + str(isolation.get("basis"))
+                ),
+            }
+        )
+    if runtime is not None and not runtime_validated:
+        unproven = ", ".join(sorted(name for name, ok in runtime.items() if ok is not True))
+        blockers.append(
+            {
+                "id": "runtime_unvalidated",
+                "external": False,
+                "detail": (
+                    "mandatory runtime probes did not all pass"
+                    + (f": {unproven}" if unproven else "")
                 ),
             }
         )
@@ -1193,7 +1217,9 @@ def pilot_readiness(
         },
     ]
 
-    environment_blocked = bool(problems) or not isolation_verified
+    environment_blocked = (
+        bool(problems) or not isolation_verified or (runtime is not None and not runtime_validated)
+    )
     if environment_blocked:
         pilot_state = "BLOCKED_BY_ENVIRONMENT"
     elif dry_run is not True:
@@ -1242,6 +1268,7 @@ def pilot_readiness(
                 "state": "verified" if isolation_verified else "unverified",
                 "isolation": isolation,
             },
+            "runtime": {"state": runtime_state, "probes": runtime or {}},
             "dry_run": {"state": dry_state, "detail": dry_run_detail},
             "authorized_pilot": {
                 "state": "ready" if ready else "blocked",
@@ -1264,7 +1291,8 @@ def pilot_readiness(
             if model_state == "listed"
             else []
         )
-        + (["offline dry run passed"] if dry_run is True else []),
+        + (["offline dry run passed"] if dry_run is True else [])
+        + (["mandatory runtime probes passed"] if runtime_validated else []),
         "blockers": blockers,
         "qualification_gaps": qualification_gaps,
         "execution": {
@@ -1310,6 +1338,7 @@ def _offline_validation(pilot: PilotConfig, harness_version: str) -> tuple[bool,
 def _pilot_readiness_now(pilot: PilotConfig, harness_version: str) -> dict[str, Any]:
     """The single readiness policy used by reporting and execution."""
     dry_ok, dry_state = _offline_validation(pilot, harness_version)
+    runtime = _cached_runtime_validation(_sandbox_signature()) if shutil.which("bwrap") else None
     return pilot_readiness(
         pilot,
         harness_version=harness_version,
@@ -1317,6 +1346,7 @@ def _pilot_readiness_now(pilot: PilotConfig, harness_version: str) -> dict[str, 
         opencode_available=harness_version != "opencode unavailable",
         dry_run=dry_ok,
         dry_run_detail=dry_state,
+        runtime=runtime,
     )
 
 
@@ -1347,6 +1377,16 @@ def _live_gate(pilot: PilotConfig | None, harness_version: str) -> tuple[bool, s
                 f"refusing live pilot ({readiness['pilot_state']})"
                 + (f": {details}" if details else ""),
             )
+        isolation = readiness["stages"]["execution_environment"]["isolation"]
+        if str(isolation.get("network", "")).startswith("shared") and (
+            os.environ.get("ASEP_ACCEPT_SHARED_NETWORK") != "1"
+        ):
+            return (
+                False,
+                "refusing live pilot: shared network access remains an isolation "
+                "limitation; set ASEP_ACCEPT_SHARED_NETWORK=1 to accept it "
+                "(model authorization is still required separately)",
+            )
         return True, ""
     # Ad-hoc live path: a subprocess in a temp dir is not isolation, so the
     # same environment and offline-validation stages apply without a config.
@@ -1356,6 +1396,14 @@ def _live_gate(pilot: PilotConfig | None, harness_version: str) -> tuple[bool, s
             False,
             "refusing live evaluation: execution environment is not verified "
             f"({isolation.get('facility')}: {isolation.get('basis')})",
+        )
+    if str(isolation.get("network", "")).startswith("shared") and (
+        os.environ.get("ASEP_ACCEPT_SHARED_NETWORK") != "1"
+    ):
+        return (
+            False,
+            "refusing live evaluation: shared network access remains an isolation "
+            "limitation; set ASEP_ACCEPT_SHARED_NETWORK=1 to accept it",
         )
     if harness_version == "opencode unavailable":
         return False, "refusing live evaluation: harness opencode is not available"
@@ -1642,8 +1690,19 @@ def _sandbox_ro_binds() -> list[str]:
     if exe:
         resolved = str(Path(exe).resolve())
         args += ["--ro-bind", resolved, resolved]
+        invoked_dir = str(Path(exe).parent)
+        if invoked_dir != str(Path(resolved).parent):
+            # The invoked path is a launcher symlink: keep it resolvable.
+            args += ["--ro-bind", invoked_dir, invoked_dir]
     seen: set[str] = set()
-    for prefix in (getattr(sys, "base_prefix", ""), sys.prefix):
+    base_prefix = getattr(sys, "base_prefix", "")
+    prefixes = [base_prefix, sys.prefix]
+    if base_prefix and not base_prefix.startswith("/usr"):
+        # The venv interpreter is a symlink chain through sibling version
+        # directories; bind the interpreter root so every link resolves.
+        interpreter_root = str(Path(base_prefix).parent)
+        args += ["--ro-bind", interpreter_root, interpreter_root]
+    for prefix in prefixes:
         if not prefix or prefix in seen or not Path(prefix).exists():
             continue
         seen.add(prefix)
@@ -1652,12 +1711,38 @@ def _sandbox_ro_binds() -> list[str]:
         # The ASEP bridge and the oracle run the project interpreter; its
         # stdlib and installed packages must be visible read-only.
         args += ["--ro-bind", prefix, prefix]
+    # An editable install keeps the package in the source tree. The bridge
+    # needs the actual runtime target, not a PYTHONPATH workaround, so expose
+    # only the package directory when no installed prefix already covers it.
+    package_root = Path(asep.__file__).resolve().parent
+    covered = any(
+        prefix and str(package_root).startswith(str(Path(prefix).resolve())) for prefix in prefixes
+    )
+    if not covered and not str(package_root).startswith("/usr"):
+        args += ["--ro-bind", str(package_root), str(package_root)]
     return args
 
 
 def _sandbox_signature() -> tuple[str, ...]:
-    """Identity of the effective sandbox configuration (binary + mounts)."""
-    return (shutil.which("bwrap") or "", *_sandbox_ro_binds())
+    """Identity of the effective sandbox and runtime policy."""
+    bun = shutil.which("bun")
+    return (
+        "bwrap",
+        shutil.which("bwrap") or "",
+        *_sandbox_ro_binds(),
+        "python",
+        sys.executable,
+        sys.version.split()[0],
+        "opencode",
+        shutil.which("opencode") or "",
+        str(TOKEN_SEMANTICS_DOC["version"]),
+        "bun",
+        str(Path(bun).resolve()) if bun else "",
+        "env",
+        *sorted(_sandbox_env(home=Path("/sandbox")).keys()),
+        "passthrough",
+        SANDBOX_ENV_PASSTHROUGH,
+    )
 
 
 def _sandbox_argv(
@@ -1674,8 +1759,10 @@ def _sandbox_argv(
     if not binary:
         raise RuntimeError("isolation unavailable: bubblewrap is required for live evaluation")
     exe = shutil.which(command[0]) if command else None
-    if exe:
-        # Execute the bound binary directly: PATH inside is intentionally minimal.
+    if exe and command and not Path(command[0]).is_absolute():
+        # Execute the bound binary directly: PATH inside is intentionally
+        # minimal. Absolute paths are preserved: resolving a venv interpreter
+        # would silently drop its environment.
         command = [str(Path(exe).resolve()), *command[1:]]
     if ready_marker is not None:
         # Written only after bwrap initialized and started the payload, so a
@@ -1897,6 +1984,255 @@ def _isolation_evidence(
             + ("" if validated else "; at least one probe failed")
         ),
     }
+
+
+def _run_in_sandbox(
+    command: list[str],
+    *,
+    workspace: Path,
+    home: Path,
+    env_extra: dict[str, str] | None = None,
+    stdin: str | None = None,
+    read_only: tuple[Path, ...] = (),
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        _sandbox_argv(command, workspace=workspace, home=home, read_only=read_only),
+        cwd=workspace,
+        input=stdin,
+        capture_output=True,
+        text=True,
+        timeout=180,
+        env=_sandbox_env(home=home, extra=env_extra or {}),
+        check=False,
+    )
+
+
+_BRIDGE_PROBE_HARNESS = """
+const ws = process.argv[2];
+const python = process.argv[3];
+const bridge = (await import("./bridge/index.ts")).default;
+const registered = [];
+const ctx = {
+  options: { enabled: true, pythonCommand: python, snapshotOriginal: true, timeoutMs: 15000 },
+  location: { directory: ws },
+  tool: {
+    hook: async (name, fn) => {
+      registered.push({ name, fn });
+      return { dispose: async () => {} };
+    },
+  },
+  session: { hook: async () => ({ dispose: async () => {} }) },
+};
+await bridge.setup(ctx);
+const hook = registered.find((r) => r.name === "execute.after");
+const event = { status: "completed", tool: "bash", result: process.env.ASEP_TEST_OUTPUT };
+await hook.fn(event);
+console.log(JSON.stringify({
+  prefix: String(event.result).slice(0, 20),
+  has_failure: String(event.result).includes("test_alloc"),
+}));
+"""
+
+
+def _runtime_bridge(root: Path, home: Path) -> bool | None:
+    bun = shutil.which("bun")
+    if not bun:
+        return None
+    bun_exe = str(Path(bun).resolve())
+    project = root / "bridge-project"
+    project.mkdir()
+    install_asep_arm(project)
+    work = project / "fixture"
+    (work / "bridge").mkdir(parents=True)
+    shutil.copyfile(
+        project / ".opencode" / "plugins" / "asep" / "index.ts", work / "bridge" / "index.ts"
+    )
+    (work / "harness.ts").write_text(_BRIDGE_PROBE_HARNESS, encoding="utf-8")
+    proc = _run_in_sandbox(
+        [bun_exe, str(work / "harness.ts"), str(project), sys.executable],
+        workspace=project,
+        home=home,
+        env_extra={
+            "ASEP_TEST_OUTPUT": (
+                "tests/test_pad.py .....\n" * 40
+                + "FAILED tests/test_a.py::test_alloc - assert 112 == 128\n"
+                + "E       assert 112 == 128\n"
+                + "========================= 1 failed, 3 passed "
+                + "in 0.42s =========================\n"
+            ),
+            "PATH": f"{Path(bun_exe).parent}:{SANDBOX_PATH}",
+        },
+        read_only=(Path(bun_exe).parent.parent,),
+    )
+    try:
+        out = json.loads(proc.stdout.strip().splitlines()[-1])
+    except (IndexError, json.JSONDecodeError):
+        return False
+    return (
+        proc.returncode == 0
+        and str(out.get("prefix", "")).startswith("asep-filtered:")
+        and out.get("has_failure") is True
+    )
+
+
+def _runtime_arm_separation(root: Path, home: Path) -> bool | None:
+    opencode = shutil.which("opencode")
+    if not opencode:
+        return None
+    command = [
+        opencode,
+        "--standalone",
+        "--print-logs",
+        "--log-level",
+        "debug",
+        "debug",
+        "agents",
+    ]
+
+    def loads_asep(project: Path, project_home: Path) -> bool:
+        proc = _run_in_sandbox(command, workspace=project, home=project_home)
+        return any(
+            "loading plugin" in line and ".opencode/plugins/asep" in line
+            for line in proc.stderr.splitlines()
+        )
+
+    native = root / "arm-native"
+    native.mkdir()
+    native_home = root / "arm-native-home"
+    native_home.mkdir()
+    asep_arm = root / "arm-asep"
+    asep_arm.mkdir()
+    asep_home = root / "arm-asep-home"
+    asep_home.mkdir()
+    install_asep_arm(asep_arm)
+    return loads_asep(asep_arm, asep_home) and not loads_asep(native, native_home)
+
+
+def _runtime_evidence() -> dict[str, bool | None]:
+    """Mandatory runtime probes in the effective execution environment.
+
+    None means the probe could not be executed: it is never treated as PASS.
+    """
+    root = Path(tempfile.mkdtemp(prefix="asep-runtime-probe-"))
+    home = root / "home"
+    home.mkdir()
+    workspace = root / "ws"
+    workspace.mkdir()
+    (workspace / "alpha.py").write_text(
+        "def alpha():\n    return 42\n\n\ndef beta():\n    return alpha() + 1\n",
+        encoding="utf-8",
+    )
+    results: dict[str, bool | None] = {}
+    try:
+        opencode = shutil.which("opencode")
+        results["harness_version"] = (
+            _sandbox_harness_version(opencode, workspace, home) if opencode else None
+        )
+        results["python_runtime"] = _sandbox_python_runtime(workspace, home)
+        results["asep_cli"] = _sandbox_cli(workspace, home)
+        results["context_delivery"] = _sandbox_context(workspace, home)
+        results["tool_filter"] = _sandbox_tool_filter(workspace, home)
+        results["recovery"] = _sandbox_recovery(workspace, home)
+        results["bridge_operation"] = _runtime_bridge(root, home)
+        results["arm_separation"] = _runtime_arm_separation(root, home)
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+    return results
+
+
+def _sandbox_harness_version(opencode: str, workspace: Path, home: Path) -> bool:
+    proc = _run_in_sandbox([opencode, "--version"], workspace=workspace, home=home)
+    return proc.returncode == 0 and "opencode v" in proc.stdout
+
+
+def _sandbox_python_runtime(workspace: Path, home: Path) -> bool:
+    proc = _run_in_sandbox(
+        [sys.executable, "-c", "import asep, mcp; print('ok')"],
+        workspace=workspace,
+        home=home,
+        env_extra={"PYTHONDONTWRITEBYTECODE": "1"},
+    )
+    return proc.returncode == 0 and proc.stdout.strip() == "ok"
+
+
+def _sandbox_cli(workspace: Path, home: Path) -> bool:
+    proc = _run_in_sandbox(
+        [sys.executable, "-m", "asep", "index", "--workspace", str(workspace), "--json"],
+        workspace=workspace,
+        home=home,
+    )
+    return proc.returncode == 0
+
+
+def _sandbox_context(workspace: Path, home: Path) -> bool:
+    proc = _run_in_sandbox(
+        [
+            sys.executable,
+            "-m",
+            "asep",
+            "context",
+            "--workspace",
+            str(workspace),
+            "--query",
+            "alpha",
+            "--json",
+        ],
+        workspace=workspace,
+        home=home,
+    )
+    if proc.returncode != 0:
+        return False
+    payload = json.loads(proc.stdout or "{}")
+    return bool(payload.get("bundle", {}).get("items"))
+
+
+def _sandbox_tool_filter(workspace: Path, home: Path) -> bool:
+    proc = _run_in_sandbox(
+        [sys.executable, "-m", "asep", "filter-output", "--workspace", str(workspace)],
+        workspace=workspace,
+        home=home,
+        stdin=json.dumps(
+            {
+                "workspace": str(workspace),
+                "tool_name": "bash",
+                "output": "FAILED test_x.py::test_y - AssertionError: boom\n"
+                + "E   AssertionError: boom\n" * 200,
+            }
+        ),
+    )
+    try:
+        payload = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return False
+    return proc.returncode == 0 and "action" in payload
+
+
+def _sandbox_recovery(workspace: Path, home: Path) -> bool:
+    source = workspace / "alpha.py"
+    script = f"""
+from pathlib import Path
+from asep.application import AsepService
+svc = AsepService(Path({str(workspace)!r}))
+svc.index()
+_, sources, _, _ = svc.store.load_snapshot()
+src = next(s for s in sources if s.relpath == "alpha.py")
+first = svc.recover(src.ref_id)
+assert first.status == "ok", first
+Path({str(source)!r}).write_text("def alpha():\\n    return 99\\n")
+svc.index()
+old = svc.recover(src.ref_id, expected_version=src.version_digest)
+assert old.status == "stale", old
+print("recovery-ok")
+"""
+    proc = _run_in_sandbox([sys.executable, "-c", script], workspace=workspace, home=home)
+    return proc.returncode == 0 and "recovery-ok" in proc.stdout
+
+
+@lru_cache(maxsize=8)
+def _cached_runtime_validation(signature: tuple[str, ...]) -> dict[str, bool | None]:
+    # The signature is the cache key: a changed runtime policy revalidates.
+    _ = signature
+    return _runtime_evidence()
 
 
 def _fixture_hash(root: Path) -> str:

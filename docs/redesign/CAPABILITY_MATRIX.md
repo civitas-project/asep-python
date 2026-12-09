@@ -100,3 +100,15 @@ Config location (workspace): `.agents/hooks.json`.
 | Runtime smoke (inside sandbox) | **PASS** | Harness version, Python packages, ASEP CLI (`index`/`context`/`filter-output`/`status`), exact recovery (historical `stale` explicit), bridge load in the ASEP arm only |
 | Network egress | **SHARED (limitation)** | Bubblewrap alone cannot filter egress; no approved proxy exists. `complete=false`; no complete security isolation is claimed |
 | Empirical readiness | **READY_FOR_AUTHORIZED_PILOT** | Execution environment verified; live evaluation still requires `ASEP_LIVE_EVAL=1` |
+
+## Runtime equivalence and acceptance (S06–S07)
+
+| Evidence | State | Notes |
+|---|---|---|
+| Smoke vs live environment | EQUIVALENT | Same mounts/env policy: no repository bind, no source-tree `PYTHONPATH`; absolute interpreter paths preserved; editable package and interpreter root read-only |
+| Runtime probes | **MANDATORY, VALIDATED** | `harness_version`, `python_runtime`, `asep_cli`, `context_delivery`, `tool_filter`, `recovery`, `bridge_operation`, `arm_separation` all true |
+| Bridge operation | **VERIFIED** | The installed project bridge transforms a tool result (`asep-filtered:`) and preserves the failure; plugin loading alone is not counted |
+| Arm separation | **VERIFIED** | ASEP plugin loads in the ASEP arm only; native arm has no ASEP plugin |
+| Validation identity | BOUND | Signature includes binary, mounts, interpreter/version, harness, Bun, env allowlist and passthrough policy; cache is keyed by it |
+| Skipped probes | **NEVER PASS** | A `None`/skipped runtime probe blocks readiness as `runtime_unvalidated` |
+| Shared network | **LIMITATION, ACCEPTED EXPLICITLY** | `ASEP_ACCEPT_SHARED_NETWORK=1` is required in addition to `ASEP_LIVE_EVAL=1`; `complete=false` |

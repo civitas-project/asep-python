@@ -867,6 +867,7 @@ def _ready_capabilities(monkeypatch: pytest.MonkeyPatch, cfg: ev.PilotConfig) ->
     monkeypatch.setattr(ev, "_probe_harness_version", lambda: "opencode v2.4.5")
     monkeypatch.setattr(ev, "_available_models", lambda: [cfg.model])
     monkeypatch.setattr(ev, "_isolation_evidence", _verified_isolation)
+    monkeypatch.setattr(ev, "_cached_runtime_validation", lambda signature: {"probe": True})
 
 
 def _unvalidated_isolation() -> dict[str, object]:
