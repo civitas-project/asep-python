@@ -219,3 +219,47 @@ pass and the full suite is green. No commit/push.
 - Live compatibility: **PARTIAL** (live Claude/Antigravity probes still unavailable here).
 - Empirical readiness: **READY, NOT AUTHORIZED** (pilot config prepared; isolation UNKNOWN; token semantics must be verified from live versioned events).
 - Demonstrated token efficiency: **NONE** (AC-14 remains EXPERIMENTAL; the n=1 pilot was inconclusive).
+
+## Empirical pilot readiness addendum (2026-12-09, directive baseline `ffb0c53`)
+
+E01–E04. Before implementation, the new regression file
+`tests/test_residual_e01_e04.py` was run against the baseline:
+**27 failed / 0 passed**. After the fixes all pass and the full suite is
+green. No commit/push. No live model request was made or authorized.
+
+| ID | Severity | Status | Root cause | Reproduction test | Fix | Verification evidence |
+|---|---|---|---|---|---|---|
+| E01 | High | RESOLVED | `pilot.toml` was descriptive only: nothing loaded or enforced it; the observed-token threshold was indistinguishable from a hard cap; records were persisted only at the end; scheduling continued when accounting became unavailable | `test_residual_e01_e04.py` E01 tests (11, all RED at baseline) | `load_pilot_config` validates harness/version pin, explicit model, task ids, trials, seed, budgets, stop rules, accounting and artifact destination; live execution refuses a harness-version mismatch or an unlisted model (never substitutes); CLI flags that conflict with the config are rejected; `_execute_schedule` persists the schedule and fsyncs each record, stops on budget or stop rules, and keeps completed records across `KeyboardInterrupt` | unknown task / zero trials / unknown stop rule rejected; v9.9.9 mismatch rejected; missing model rejected with "no substitution"; limits report `strict_token_cap=false` and mark `max_total_tokens` soft; token/wall/trial exhaustion each stop; accounting-unavailable stops; interruption leaves 2 JSONL records + schedule; conflicting `--trials` exits 2; `--dry-run --pilot` validates 12 pairs / 24 runs |
+| E02 | High | RESOLVED (pilot scope) | `compile-context` told both arms to run ASEP, so the native baseline required the treatment; the recovery prompt also mentioned ASEP in the shared objective; whole-system and mechanism evidence were mixed; pilot scope was implicit | E02 tests (5) | `prompt_for(task, arm)` keeps one objective and appends the ASEP availability note only to the treatment arm; native runs install nothing; `design.scope`, `qualification_scope` and `experiments.whole_system` vs `experiments.mechanism_evidence` are reported separately; `scope="pilot"` is validated | native prompt contains no "asep"; treatment prompt starts from the same objective; native workspace observes `baseline`, treatment observes `asep-plugin`, a mislabelled native arm is a mismatch; pilot report says pilot only and lists the four pilot tasks; whole-system contrast/primary metric separated from non-generalizing mechanism evidence |
+| E03 | High | RESOLVED | Recovery was declared verified when the snapshot blob merely existed; context adequacy was inferred from `items > 0`; the retained original was not tied to its bytes; evidence-collection overhead was unaccounted | E03 tests (5) | `original_sha256` is recorded at retention; recovery is actually invoked (`AsepService.recover`) and must return bytes matching both the blob and the claimed original; context delivery checks recorded relpaths against independent fixture expectations and re-derives the bundle; `instrumentation_s` is recorded outside arm wall time | exact recovery verified; a still-existing blob with a wrong original digest yields `original_retained=failure` and `recovery=failure`; recovery is invoked (monkeypatched call list); a nonempty but wrong-file bundle is `context_delivery=failure`; 0.25 s instrumentation reported separately from 1.0 s arm time |
+| E04 | High | RESOLVED (measurement); isolation stays UNKNOWN | Token semantics accepted any nonempty version string and one exercised subset; usage completeness was inferred from a syntactically valid stream; configuration equivalence trusted arm labels | E04 tests (6) | `TOKEN_SEMANTICS_DOC` pins the documented harness version and claims; verification requires the matching version and both subset relationships exercised; `usage_state` preserves `missing`/`partial`/`measured`/`estimated` and `usage_complete` additionally requires verified semantics; `_arm_configuration` observes the installation on disk; blocker details name the exact reason | wrong/unversioned harness rejected, reasoning subset required; all four usage states distinct; a complete stream with unverified semantics is not complete usage; label-only configuration is UNKNOWN while observed evidence is ok and a mismatch is violated; isolation remains UNKNOWN with the sandbox reason recorded |
+
+Existing D04/D05 expectations were tightened with the new requirements
+(documented harness version, exact recovery) rather than weakened; no
+qualification predicate was relaxed.
+
+### Final gates (actuals)
+
+- `uv sync --locked` → 0; `ruff check .` → 0; `ruff format --check .` → 0
+  (72 files); `mypy --strict src/asep` → 0 (16 files).
+- `pytest --cov=asep --cov-branch` → **408 passed**, branch coverage **79%**.
+- `pip-audit` → 0 (clean; `asep` itself is not on PyPI, expected skip).
+- `uv build` → 0 (sdist + wheel).
+- Pilot dry run (`--dry-run --pilot benchmarks/pilot.toml`) → 0, scope
+  `pilot`, 12 planned pairs / 24 runs, `ac14=EXPERIMENTAL`.
+- Readiness report (`--readiness-report --pilot ...`) → 0,
+  `readiness=ready-not-authorized`, harness `v2.4.5` verified, model
+  `opencode/tinsel-alpha-free` listed, substitution not allowed, limits
+  report `strict_token_cap=false`.
+- Remaining external blockers: isolation unvalidated (bubblewrap 0.13.1
+  available, not used), live evaluation not authorized, token semantics and
+  complete usage unverified until representative live events, pilot-scale
+  sample, host-level ASEP availability in both arms.
+
+### Qualifications after E closure
+
+- Deterministic verification: **QUALIFIED** (408 tests, strict gates).
+- Pilot readiness: **READY, NOT AUTHORIZED** (validated config and schedule;
+  no live calls).
+- Empirical qualification: unchanged **EXPERIMENTAL** (AC-14); pilot
+  readiness is not empirical qualification.

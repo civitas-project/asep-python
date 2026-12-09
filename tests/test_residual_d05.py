@@ -8,6 +8,7 @@ to the whole architecture.
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import sys
 from pathlib import Path
@@ -135,8 +136,12 @@ def test_d05_bypass_evidence_is_classified_from_recorded_decisions(tmp_path: Pat
 def test_d05_transformation_and_recovery_are_verified(tmp_path: Path) -> None:
     store = WorkspaceStore(tmp_path)
     store.ensure_schema()
+    original = b"original output"
     digest = store.put_blob(
-        b"original output", ref_id="tool-output", relpath="<tool-output>", expires_at=10_000.0
+        original,
+        ref_id="tool-output",
+        relpath="<tool-output>",
+        expires_at=ev.time.time() + 3600,
     )
     store.record_usage(
         {
@@ -146,10 +151,12 @@ def test_d05_transformation_and_recovery_are_verified(tmp_path: Path) -> None:
             "format": "pytest",
             "diagnostics": [],
             "recover_ref": f"blob:{digest}",
+            "original_sha256": hashlib.sha256(original).hexdigest(),
         }
     )
     evidence = dict(ev._optimization_evidence("asep", "", tmp_path, tool_calls=1))
     assert evidence["tool_output_reduction"] == "verified"
+    assert evidence["original_retained"] == "verified"
     assert evidence["recovery"] == "verified"
 
 
@@ -157,5 +164,9 @@ def test_d05_context_compilation_is_its_own_mechanism(tmp_path: Path) -> None:
     store = WorkspaceStore(tmp_path)
     store.ensure_schema()
     store.record_usage({"kind": "optimization", "mechanism": "context_compilation", "items": 3})
-    evidence = ev._optimization_evidence("asep", "", tmp_path, tool_calls=0)
-    assert evidence == (("context_compilation", "verified"),)
+    evidence = dict(ev._optimization_evidence("asep", "", tmp_path, tool_calls=0))
+    # Invocation is recorded, but a nonempty bundle alone is not adequate
+    # context: delivery (and therefore compilation success) stays unknown
+    # without an independent expectation.
+    assert evidence["context_compilation"] == "unknown"
+    assert evidence["context_delivery"] == "unknown"

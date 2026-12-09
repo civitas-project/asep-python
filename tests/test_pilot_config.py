@@ -47,8 +47,10 @@ def test_pilot_declares_budgets_accounting_and_artifacts() -> None:
 def test_pilot_is_ready_but_not_authorized() -> None:
     config = load_config()
     assert config["status"] == "ready-not-authorized"
+    assert config["scope"] == "pilot"
     assert "ASEP_LIVE_EVAL=1" in config["commands"]["live"]
-    assert "--max-total-tokens" in config["commands"]["live"]
+    assert "--pilot benchmarks/pilot.toml" in config["commands"]["live"]
+    assert config["budgets"]["max_total_tokens"] > 0
 
 
 def test_pilot_dry_run_command_works(capsys) -> None:  # type: ignore[no-untyped-def]

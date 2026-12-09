@@ -238,3 +238,34 @@ EXPERIMENTAL. Same-host targeted A/B: no material runtime regression.
 Qualifications: deterministic verification **QUALIFIED**; live
 compatibility **PARTIAL**; empirical readiness **READY, NOT AUTHORIZED**;
 demonstrated token efficiency **NONE** (AC-14 EXPERIMENTAL).
+
+## Empirical pilot readiness (2026-12-09, directive baseline `ffb0c53`)
+
+E01–E04 closed locally; full audit trail in `STABILIZATION_LEDGER.md`.
+
+- `benchmarks/pilot.toml` is authoritative and validated by
+  `eval_paired.py --pilot`: harness version pin, explicit model, task ids,
+  trials, seed, stop rules, budgets and artifact destination. Live flags
+  that conflict with it are rejected, and an unavailable harness/model
+  refuses execution instead of substituting.
+- Hard limits (per-run timeout, trial count, wall clock between runs) are
+  distinguished from the soft observed-token threshold; no strict provider
+  token cap is claimed.
+- Records are fsynced incrementally; interruption keeps completed evidence;
+  loss of required accounting stops the schedule.
+- Both arms share the objective and the independent oracle. ASEP is
+  appended only to the treatment prompt and installed only in that arm.
+  Whole-system pairs and per-mechanism evidence are reported separately,
+  and the four-task pilot is explicitly `scope="pilot"`.
+- Mechanism evidence distinguishes invocation, delivered context,
+  transformation, original retention, recovery invocation and exact
+  recovery. A nonempty bundle or an existing snapshot is not success.
+- Token semantics require the documented harness version plus exercised
+  subset relationships; `missing`/`partial`/`measured`/`estimated` usage
+  stay distinct; configuration equivalence uses observed installation
+  evidence; isolation remains **UNKNOWN**.
+- Gates: **408 passed**, branch coverage 79%, ruff/format clean, mypy
+  strict clean (16 files), `pip-audit` clean, `uv build` ok.
+- Offline pilot dry run and the machine-readable readiness report
+  (`benchmarks/results/pilot-readiness.json`) pass. **No live calls were
+  authorized or made**; AC-14 remains **EXPERIMENTAL**.

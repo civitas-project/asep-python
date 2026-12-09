@@ -5,6 +5,8 @@
 
 kind = "asep-empirical-pilot"
 status = "ready-not-authorized"
+# A pilot is a small sample, not a qualification of every supported workload.
+scope = "pilot"
 
 [harness]
 name = "opencode"
@@ -56,9 +58,10 @@ persist_uncertainty = true
 persist_token_semantics = true
 
 [commands]
-dry_run = "uv run python benchmarks/eval_paired.py --dry-run"
+dry_run = "uv run python benchmarks/eval_paired.py --dry-run --pilot benchmarks/pilot.toml"
+readiness = "uv run python benchmarks/eval_paired.py --readiness-report --pilot benchmarks/pilot.toml --out benchmarks/results/pilot-readiness.json"
 # Only after explicit authorization:
-live = "ASEP_LIVE_EVAL=1 ASEP_EVAL_MODEL=opencode/tinsel-alpha-free uv run python benchmarks/eval_paired.py --trials 3 --tasks explore-components,investigate-failure,recover-evidence,compile-context --max-total-tokens 2000000 --max-wall-seconds 7200 --out benchmarks/results/pilot.json"
+live = "ASEP_LIVE_EVAL=1 uv run python benchmarks/eval_paired.py --pilot benchmarks/pilot.toml"
 
 [stop_rules]
 # A pilot is not a qualification. Stop and report; never rerun until the
@@ -69,4 +72,5 @@ abort_on = [
   "optimization_not_exercised",
   "configuration_mismatch",
   "unverified_token_semantics",
+  "accounting_unavailable",
 ]

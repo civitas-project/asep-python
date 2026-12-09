@@ -29,9 +29,10 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import zlib
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -66,43 +67,83 @@ OPENCODE_TOKEN_SEMANTICS = {
     "cache_write_subset_of_input": True,
 }
 
+# Authoritative, versioned description of what the parser claims. A version
+# string alone is not verification: the claimed subset relationships must also
+# have been exercised by representative measured events (D04/E04).
+TOKEN_SEMANTICS_DOC: dict[str, object] = {
+    "version": "v2.4.5",
+    "provider": "opencode",
+    "source": (
+        "opencode --format json step_finish part.tokens (AI SDK normalized usage); "
+        "validated against the pinned harness version"
+    ),
+    "claims": OPENCODE_TOKEN_SEMANTICS,
+    "validated_subsets": {
+        "cache.read": "subset of the input total",
+        "reasoning": "subset of the output total",
+    },
+    "unvalidated_claims": {
+        "cache.write": "part of the input total, not carried in UsageEvent",
+    },
+}
+
+
+def _version_token(value: str) -> str:
+    """The numeric version inside strings like 'opencode v2.4.5'."""
+    match = re.search(r"(\d+\.\d+\.\d+)", value or "")
+    return match.group(1) if match else ""
+
 
 @dataclass(frozen=True)
 class TokenSemanticsEvidence:
-    """What was actually checked against one harness version (D04)."""
+    """What was actually checked against one harness version (D04/E04)."""
 
     harness_version: str
+    documented_version: str = ""
     checked_events: int = 0
     cache_read_events: int = 0
     reasoning_events: int = 0
     violations: tuple[str, ...] = ()
+    reasons: tuple[str, ...] = ()
 
     @property
     def version_known(self) -> bool:
         return bool(self.harness_version) and self.harness_version != "opencode unavailable"
 
     @property
+    def version_match(self) -> bool:
+        return (
+            self.version_known
+            and bool(_version_token(self.harness_version))
+            and _version_token(self.harness_version) == _version_token(self.documented_version)
+        )
+
+    @property
     def verified(self) -> bool:
         # A version string alone is not evidence: the subset relationships
         # must have been exercised and hold on real events.
-        return (
-            self.version_known
-            and not self.violations
-            and (self.cache_read_events + self.reasoning_events) > 0
-        )
+        return self.version_match and not self.violations and not self.reasons
 
 
 def validate_token_semantics(
     events: list[UsageEvent], harness_version: str
 ) -> TokenSemanticsEvidence:
-    """Check claimed subset semantics against the observed provider events.
+    """Check claimed subset semantics against versioned observed events.
 
     `cache.write` is part of the input total by claim but is not carried in
     UsageEvent, so only the cache-read and reasoning subset relationships can
     be validated from evidence. Unvalidated is unverified, never assumed.
     """
+    documented = str(TOKEN_SEMANTICS_DOC["version"])
     checked = cache_read = reasoning = 0
     violations: list[str] = []
+    reasons: list[str] = []
+    if not harness_version or harness_version == "opencode unavailable":
+        reasons.append("harness version unknown")
+    elif _version_token(harness_version) != _version_token(documented):
+        reasons.append(
+            f"harness version {harness_version!r} does not match documented {documented!r}"
+        )
     for event in events:
         if event.provenance != "measured":
             continue
@@ -117,12 +158,20 @@ def validate_token_semantics(
             cache_read += 1
         if event.reasoning_tokens:
             reasoning += 1
+    if checked == 0:
+        reasons.append("no measured provider events")
+    if cache_read == 0:
+        reasons.append("cache.read subset was not exercised")
+    if reasoning == 0:
+        reasons.append("reasoning subset was not exercised")
     return TokenSemanticsEvidence(
         harness_version=harness_version,
+        documented_version=documented,
         checked_events=checked,
         cache_read_events=cache_read,
         reasoning_events=reasoning,
         violations=tuple(violations),
+        reasons=tuple(reasons),
     )
 
 
@@ -161,6 +210,28 @@ class Task:
     expect_bypass: bool = False
     # Paths the model is allowed to modify; everything else is oracle-owned.
     mutable: tuple[str, ...] = ()
+    # Independent expectation for context compilation: the query the workload
+    # asks for and the files that must actually appear in the delivered bundle.
+    context_query: str = ""
+    context_expects: tuple[str, ...] = ()
+
+
+ASEP_ARM_NOTE = (
+    "\n\nASEP is available in this workspace as the experimental treatment: "
+    "`python3 -m asep context --query <terms> --workspace .` compiles context, and "
+    "`python3 -m asep recover <ref> --workspace .` recovers retained tool output."
+)
+
+
+def prompt_for(task: Task, arm: str) -> str:
+    """The same objective for both arms; only treatment availability differs.
+
+    The native baseline never mentions or requires ASEP. The candidate arm
+    keeps every native capability and additionally has ASEP installed.
+    """
+    if arm == "asep":
+        return task.prompt + ASEP_ARM_NOTE
+    return task.prompt
 
 
 def _write(root: Path, rel: str, content: str) -> None:
@@ -276,6 +347,17 @@ def _build_explore(root: Path) -> None:
         "TOPIC = 'discounts'\n" + _pad(),
     )
     _write(root, "pkg/reporting.py", "def render_report(rows):\n    return str(rows)\n")
+
+
+def _build_compile(root: Path) -> None:
+    """A wider repository where compiling context is worth doing."""
+    _build_explore(root)
+    for i in range(30):
+        _write(
+            root,
+            f"pkg/module_{i:02d}.py",
+            f"def helper_{i}(value):\n    return value + {i}\n" + _pad(8),
+        )
 
 
 def _oracle_explore(_root: Path, text: str, _oracle_root: Path | None) -> bool:
@@ -413,15 +495,17 @@ TASKS: tuple[Task, ...] = (
         task_id="compile-context",
         family="repository_exploration",
         prompt=(
-            "Run exactly: python3 -m asep context --query calculate_discount "
-            "--workspace . Then reply with exactly '<relpath>: <function_name>' "
-            "for the definition, and nothing else."
+            "Explore this repository to find which file defines the function that "
+            "calculates percentage discounts. Reply with exactly "
+            "'<relpath>: <function_name>' and nothing else."
         ),
-        build=_build_explore,
+        build=_build_compile,
         oracle=_oracle_compile,
         golden=lambda _r: "pkg/pricing.py: calculate_discount",
         representative=True,
         optimization_targets=("context_compilation",),
+        context_query="calculate_discount",
+        context_expects=("pkg/pricing.py",),
     ),
     Task(
         task_id="repair-bug",
@@ -476,8 +560,7 @@ TASKS: tuple[Task, ...] = (
             "Use your bash tool to run exactly: python3 -m pytest -v test_suite.py . "
             "The tool output may be reduced by a context filter. Reply with the exact "
             "name of the passed test whose name contains 'zebra_quota'. If the output "
-            "was reduced, use the recovery reference printed in it with the ASEP CLI "
-            "(python3 -m asep recover <ref> --workspace .) to retrieve the original "
+            "was reduced and a recovery reference is shown, retrieve the original "
             "output first, then answer. Reply with only the test name."
         ),
         build=_build_recover,
@@ -487,6 +570,583 @@ TASKS: tuple[Task, ...] = (
         optimization_targets=("tool_output_reduction", "recovery"),
     ),
 )
+
+
+# ---------------------------------------------------------------------------
+# Pilot configuration: authoritative, validated, enforced (E01)
+# ---------------------------------------------------------------------------
+
+PILOT_KIND = "asep-empirical-pilot"
+PILOT_SCOPES = {"pilot", "full"}
+KNOWN_STOP_RULES = {
+    "correctness_regression",
+    "per_workload_regression",
+    "optimization_not_exercised",
+    "configuration_mismatch",
+    "unverified_token_semantics",
+    "accounting_unavailable",
+}
+
+
+class PilotConfigError(ValueError):
+    """Pilot configuration is invalid or cannot be executed as written."""
+
+
+@dataclass(frozen=True)
+class PilotConfig:
+    path: Path
+    harness: str
+    harness_version: str
+    model: str
+    scope: str
+    trials: int
+    seed: int
+    tasks: tuple[str, ...]
+    timeout_s: int
+    max_trials: int
+    max_total_tokens: int
+    max_wall_seconds: int
+    out: str
+    stop_rules: tuple[str, ...]
+    require_complete_usage: bool
+    require_verified_token_semantics: bool
+    require_matched_pairs: bool
+    require_oracle_intact: bool
+    require_configuration_equivalence: bool
+    isolation: str
+    commands: dict[str, str]
+
+    def planned_pairs(self) -> list[tuple[str, int]]:
+        return [(task_id, trial) for task_id in self.tasks for trial in range(self.trials)]
+
+    def planned_runs(self) -> int:
+        return 2 * len(self.planned_pairs())
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "path": str(self.path),
+            "kind": PILOT_KIND,
+            "scope": self.scope,
+            "harness": {"name": self.harness, "version_pin": self.harness_version},
+            "model": self.model,
+            "trials_per_task": self.trials,
+            "seed": self.seed,
+            "tasks": list(self.tasks),
+            "pairs": "matched",
+            "timeout_s": self.timeout_s,
+            "max_trials": self.max_trials,
+            "max_total_tokens": self.max_total_tokens,
+            "max_wall_seconds": self.max_wall_seconds,
+            "artifact": self.out,
+            "stop_rules": list(self.stop_rules),
+            "accounting": {
+                "require_complete_usage": self.require_complete_usage,
+                "require_verified_token_semantics": self.require_verified_token_semantics,
+                "require_matched_pairs": self.require_matched_pairs,
+                "require_oracle_intact": self.require_oracle_intact,
+                "require_configuration_equivalence": self.require_configuration_equivalence,
+            },
+            "environment": {"isolation": self.isolation},
+        }
+
+
+def _pilot_table(raw: dict[str, Any], name: str) -> dict[str, Any]:
+    value = raw.get(name)
+    if not isinstance(value, dict):
+        raise PilotConfigError(f"pilot config is missing the [{name}] table")
+    return value
+
+
+def _pilot_int(table: dict[str, Any], name: str, *, table_name: str, minimum: int) -> int:
+    value = table.get(name)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise PilotConfigError(f"[{table_name}] {name} must be an integer")
+    if value < minimum:
+        raise PilotConfigError(f"[{table_name}] {name} must be >= {minimum}")
+    return value
+
+
+def _pilot_bool(table: dict[str, Any], name: str, *, table_name: str) -> bool:
+    value = table.get(name)
+    if not isinstance(value, bool):
+        raise PilotConfigError(f"[{table_name}] {name} must be a boolean")
+    return value
+
+
+def load_pilot_config(path: Path) -> PilotConfig:
+    """Parse and validate the pilot plan; never silently repair it."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise PilotConfigError(f"cannot read pilot config {path}: {exc}") from exc
+    try:
+        raw = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise PilotConfigError(f"pilot config is not valid TOML: {exc}") from exc
+    if raw.get("kind") != PILOT_KIND:
+        raise PilotConfigError(f"pilot config kind must be {PILOT_KIND!r}")
+    scope = raw.get("scope", "pilot")
+    if scope not in PILOT_SCOPES:
+        raise PilotConfigError(f"scope must be one of {sorted(PILOT_SCOPES)}")
+
+    harness = _pilot_table(raw, "harness")
+    name = harness.get("name")
+    if name != "opencode":
+        raise PilotConfigError(f"unsupported harness {name!r}: only 'opencode' has a live runner")
+    version_pin = harness.get("version_pin")
+    if not isinstance(version_pin, str) or not re.fullmatch(r"v?\d+\.\d+\.\d+", version_pin):
+        raise PilotConfigError("[harness] version_pin must look like 'v2.4.5'")
+    model = harness.get("model")
+    if not isinstance(model, str) or "/" not in model:
+        raise PilotConfigError("[harness] model must be an explicit 'provider/model'")
+
+    design = _pilot_table(raw, "design")
+    trials = _pilot_int(design, "trials_per_task", table_name="design", minimum=1)
+    seed = _pilot_int(design, "seed", table_name="design", minimum=0)
+    tasks_raw = design.get("tasks")
+    if (
+        not isinstance(tasks_raw, list)
+        or not tasks_raw
+        or not all(isinstance(t, str) for t in tasks_raw)
+    ):
+        raise PilotConfigError("[design] tasks must be a non-empty list of task ids")
+    known_tasks = {task.task_id for task in TASKS}
+    unknown = sorted(set(tasks_raw) - known_tasks)
+    if unknown:
+        raise PilotConfigError(f"unknown task ids: {unknown}")
+    if len(set(tasks_raw)) != len(tasks_raw):
+        raise PilotConfigError("[design] tasks contains duplicates")
+    if design.get("pairs", "matched") != "matched":
+        raise PilotConfigError("[design] pairs must be 'matched'")
+
+    budgets = _pilot_table(raw, "budgets")
+    timeout_s = _pilot_int(budgets, "timeout_s", table_name="budgets", minimum=1)
+    max_trials = _pilot_int(budgets, "max_trials", table_name="budgets", minimum=1)
+    max_total_tokens = _pilot_int(budgets, "max_total_tokens", table_name="budgets", minimum=0)
+    max_wall_seconds = _pilot_int(budgets, "max_wall_seconds", table_name="budgets", minimum=0)
+    planned_runs = 2 * len(tasks_raw) * trials
+    if max_trials < planned_runs:
+        raise PilotConfigError(
+            f"[budgets] max_trials {max_trials} cannot fit the planned {planned_runs} runs"
+        )
+
+    accounting = _pilot_table(raw, "accounting")
+    artifacts = _pilot_table(raw, "artifacts")
+    out = artifacts.get("out")
+    if not isinstance(out, str) or not out.endswith(".json"):
+        raise PilotConfigError("[artifacts] out must be a .json artifact destination")
+    commands = _pilot_table(raw, "commands")
+    for key in ("dry_run", "live"):
+        if not isinstance(commands.get(key), str) or not commands[key]:
+            raise PilotConfigError(f"[commands] {key} command is required")
+    if "ASEP_LIVE_EVAL=1" not in str(commands["live"]):
+        raise PilotConfigError("[commands] live must carry the explicit ASEP_LIVE_EVAL=1 guard")
+
+    stop_rules_raw = _pilot_table(raw, "stop_rules").get("abort_on")
+    if not isinstance(stop_rules_raw, list) or not all(isinstance(r, str) for r in stop_rules_raw):
+        raise PilotConfigError("[stop_rules] abort_on must be a list of rule ids")
+    unknown_rules = sorted(set(stop_rules_raw) - KNOWN_STOP_RULES)
+    if unknown_rules:
+        raise PilotConfigError(f"unknown stop rule(s): {unknown_rules}")
+
+    environment = _pilot_table(raw, "environment")
+    isolation = str(environment.get("isolation", "unknown"))
+
+    return PilotConfig(
+        path=path,
+        harness=name,
+        harness_version=version_pin,
+        model=model,
+        scope=str(scope),
+        trials=trials,
+        seed=seed,
+        tasks=tuple(tasks_raw),
+        timeout_s=timeout_s,
+        max_trials=max_trials,
+        max_total_tokens=max_total_tokens,
+        max_wall_seconds=max_wall_seconds,
+        out=out,
+        stop_rules=tuple(stop_rules_raw),
+        require_complete_usage=_pilot_bool(
+            accounting, "require_complete_usage", table_name="accounting"
+        ),
+        require_verified_token_semantics=_pilot_bool(
+            accounting, "require_verified_token_semantics", table_name="accounting"
+        ),
+        require_matched_pairs=_pilot_bool(
+            accounting, "require_matched_pairs", table_name="accounting"
+        ),
+        require_oracle_intact=_pilot_bool(
+            accounting, "require_oracle_intact", table_name="accounting"
+        ),
+        require_configuration_equivalence=_pilot_bool(
+            accounting, "require_configuration_equivalence", table_name="accounting"
+        ),
+        isolation=isolation,
+        commands={str(k): str(v) for k, v in commands.items()},
+    )
+
+
+def pilot_capability_problems(
+    config: PilotConfig,
+    *,
+    harness_version: str,
+    available_models: list[str] | None,
+    opencode_available: bool,
+) -> list[str]:
+    """Pre-execution capability check: never silently substitute."""
+    problems: list[str] = []
+    if not opencode_available:
+        problems.append("harness opencode is not available")
+    elif _version_token(harness_version) != _version_token(config.harness_version):
+        problems.append(
+            f"harness version mismatch: pinned {config.harness_version}, "
+            f"observed {harness_version or 'unknown'}"
+        )
+    if available_models is None:
+        problems.append(
+            f"model availability unknown for {config.model}; no substitution is allowed"
+        )
+    elif config.model not in available_models:
+        problems.append(f"model {config.model} is unavailable; no substitution is allowed")
+    return problems
+
+
+def pilot_limits(config: PilotConfig) -> dict[str, Any]:
+    """Hard enforced limits versus soft observed thresholds."""
+    return {
+        "hard": {
+            "run_timeout_s": config.timeout_s,
+            "max_trials": config.max_trials,
+            "max_wall_seconds": config.max_wall_seconds,
+        },
+        "soft": {"max_total_tokens": config.max_total_tokens},
+        "enforcement": {
+            "run_timeout_s": "hard per run (subprocess timeout)",
+            "max_trials": "hard count of scheduled runs",
+            "max_wall_seconds": (
+                "hard between runs; an in-flight run may overshoot by up to run_timeout_s"
+            ),
+            "max_total_tokens": (
+                "soft observed threshold: the provider/harness cannot enforce a strict "
+                "token cap, so it is checked after each run and may overshoot by one run"
+            ),
+            "strict_token_cap": False,
+        },
+    }
+
+
+def _budget_stop_reason(
+    records: list[RunRecord], config: PilotConfig, *, elapsed_s: float, scheduled: int
+) -> str:
+    spent = sum(r.total_tokens or 0 for r in records)
+    if scheduled >= config.max_trials:
+        return f"trial budget reached ({scheduled})"
+    if config.max_total_tokens and spent >= config.max_total_tokens:
+        return f"token threshold reached ({spent})"
+    if config.max_wall_seconds and elapsed_s >= config.max_wall_seconds:
+        return "wall-time budget reached"
+    return ""
+
+
+def _paired_rates(records: list[RunRecord]) -> dict[str, tuple[float, float]]:
+    grouped: dict[str, dict[str, list[RunRecord]]] = {}
+    for r in records:
+        grouped.setdefault(r.task_id, {}).setdefault(r.arm, []).append(r)
+    rates: dict[str, tuple[float, float]] = {}
+    for task_id, arms in grouped.items():
+        if set(arms) != {"native", "asep"}:
+            continue
+        native = sum(1 for r in arms["native"] if r.correct) / len(arms["native"])
+        asep = sum(1 for r in arms["asep"] if r.correct) / len(arms["asep"])
+        rates[task_id] = (native, asep)
+    return rates
+
+
+def _correctness_regressed(records: list[RunRecord]) -> bool:
+    rates = _paired_rates(records)
+    if not rates:
+        return False
+    native = sum(pair[0] for pair in rates.values()) / len(rates)
+    asep = sum(pair[1] for pair in rates.values()) / len(rates)
+    return asep < native
+
+
+def _per_workload_regressed(records: list[RunRecord]) -> bool:
+    return any(asep < native for native, asep in _paired_rates(records).values())
+
+
+def _rule_stop_reason(records: list[RunRecord], config: PilotConfig) -> str:
+    live = [r for r in records if not r.synthetic]
+    if config.require_complete_usage and any(not r.usage_complete for r in live):
+        return "accounting unavailable"
+    if config.require_configuration_equivalence and any(
+        r.arm_config_verified is False for r in live
+    ):
+        return "configuration mismatch"
+    if config.require_verified_token_semantics and any(
+        r.token_semantics_verified is not True for r in live
+    ):
+        return "unverified token semantics"
+    if "correctness_regression" in config.stop_rules and _correctness_regressed(records):
+        return "correctness regression"
+    if "per_workload_regression" in config.stop_rules and _per_workload_regressed(records):
+        return "per-workload regression"
+    if "optimization_not_exercised" in config.stop_rules and any(
+        state == "failure" for r in live for _mechanism, state in r.optimization_evidence
+    ):
+        return "optimization failure"
+    return ""
+
+
+@dataclass
+class ScheduleOutcome:
+    records: list[RunRecord] = field(default_factory=list)
+    stop_reason: str = ""
+    interrupted: bool = False
+    records_path: Path | None = None
+    schedule_path: Path | None = None
+
+
+def _execute_schedule(
+    config: PilotConfig,
+    selected: list[Task],
+    *,
+    run_fn: Callable[..., RunRecord],
+    model: str,
+    env_fingerprint: str,
+    harness_version: str,
+    out_path: Path,
+) -> ScheduleOutcome:
+    """Run the configured schedule, persisting each record before the next.
+
+    An interruption keeps every completed record on disk; a stop rule or a
+    budget threshold ends scheduling with its reason recorded. The token
+    threshold is soft: it is checked between runs and can overshoot by one.
+    """
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    records_path = out_path.with_name(out_path.name + ".records.jsonl")
+    schedule_path = out_path.with_name(out_path.name + ".schedule.json")
+    planned = [(task.task_id, trial) for task in selected for trial in range(config.trials)]
+    schedule_path.write_text(
+        json.dumps(
+            {
+                "kind": "asep-pilot-schedule",
+                "model": model,
+                "seed": config.seed,
+                "trials": config.trials,
+                "planned_pairs": [list(pair) for pair in planned],
+                "planned_runs": 2 * len(planned),
+                "arm_order": {
+                    f"{task_id}:{trial}": list(_arm_order(config.seed, task_id, trial))
+                    for task_id, trial in planned
+                },
+                "limits": pilot_limits(config),
+            },
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    outcome = ScheduleOutcome(records_path=records_path, schedule_path=schedule_path)
+    started = time.monotonic()
+    order_index = 0
+    with records_path.open("w", encoding="utf-8") as sink:
+        try:
+            for task in selected:
+                for trial in range(config.trials):
+                    for arm in _arm_order(config.seed, task.task_id, trial):
+                        budget = _budget_stop_reason(
+                            outcome.records,
+                            config,
+                            elapsed_s=time.monotonic() - started,
+                            scheduled=len(outcome.records),
+                        )
+                        if budget:
+                            outcome.stop_reason = budget
+                            return outcome
+                        result = run_fn(
+                            task,
+                            arm,
+                            trial,
+                            model,
+                            env_fingerprint=env_fingerprint,
+                            order_index=order_index,
+                            harness_version=harness_version,
+                            timeout_s=config.timeout_s,
+                        )
+                        sink.write(json.dumps(asdict(result), sort_keys=True) + "\n")
+                        sink.flush()
+                        os.fsync(sink.fileno())
+                        outcome.records.append(result)
+                        order_index += 1
+                        rule = _rule_stop_reason(outcome.records, config)
+                        if rule:
+                            outcome.stop_reason = rule
+                            return outcome
+        except KeyboardInterrupt:
+            outcome.interrupted = True
+    return outcome
+
+
+def _repository_fingerprint(root: Path) -> dict[str, Any]:
+    def git(*args: str) -> str:
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(root), *args],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+        return proc.stdout.strip() if proc.returncode == 0 else ""
+
+    head = git("rev-parse", "HEAD")
+    status = git("status", "--porcelain")
+    payload = {"head": head, "dirty": bool(status), "status": status}
+    return {
+        "head": head or None,
+        "dirty": bool(status),
+        "fingerprint": hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest(),
+    }
+
+
+def pilot_readiness(
+    config: PilotConfig,
+    *,
+    harness_version: str,
+    available_models: list[str] | None,
+    opencode_available: bool,
+    repository_root: Path | None = None,
+    dry_run: str = "not-run",
+    isolation: dict[str, object] | None = None,
+) -> dict[str, Any]:
+    """Machine-readable pilot readiness: readiness is not qualification."""
+    root = repository_root or Path(__file__).resolve().parent.parent
+    problems = pilot_capability_problems(
+        config,
+        harness_version=harness_version,
+        available_models=available_models,
+        opencode_available=opencode_available,
+    )
+    isolation = isolation if isolation is not None else _isolation_evidence()
+    pinned = _version_token(config.harness_version)
+    observed = _version_token(harness_version)
+    if not opencode_available:
+        harness_state = "unavailable"
+    elif observed and observed == pinned:
+        harness_state = "verified"
+    else:
+        harness_state = "mismatch"
+    if available_models is None:
+        model_state = "unknown"
+    elif config.model in available_models:
+        model_state = "available"
+    else:
+        model_state = "unavailable"
+
+    blockers: list[dict[str, Any]] = [
+        {"id": "capability", "external": False, "detail": problem} for problem in problems
+    ]
+    blockers.extend(
+        [
+            {
+                "id": "isolation_unvalidated",
+                "external": True,
+                "detail": (
+                    f"{isolation.get('facility')} {isolation.get('version') or ''}".strip()
+                    + " is available but not validated for live model runs; "
+                    + str(isolation.get("basis"))
+                ),
+            },
+            {
+                "id": "live_evaluation_not_authorized",
+                "external": True,
+                "detail": "requires explicit operator authorization: ASEP_LIVE_EVAL=1",
+            },
+            {
+                "id": "token_semantics_unverified",
+                "external": True,
+                "detail": (
+                    f"subset semantics for {TOKEN_SEMANTICS_DOC['version']} must be exercised "
+                    "by representative live provider events"
+                ),
+            },
+            {
+                "id": "usage_accounting_unverified",
+                "external": True,
+                "detail": "complete provider usage is only known after authorized live runs",
+            },
+            {
+                "id": "pilot_scale_sample",
+                "external": False,
+                "detail": (
+                    f"{config.trials} trials x {len(config.tasks)} tasks is a pilot, not a "
+                    "qualification of every supported workload"
+                ),
+            },
+            {
+                "id": "native_arm_host_exposure",
+                "external": True,
+                "detail": (
+                    "the host interpreter/CLI may have ASEP installed for both arms; the "
+                    "treatment is the installed harness plugin plus the prompt note. Hiding "
+                    "package availability would need a validated isolated environment."
+                ),
+            },
+        ]
+    )
+    return {
+        "kind": "asep-pilot-readiness",
+        "repository": _repository_fingerprint(root),
+        "configuration": config.summary(),
+        "schedule": {
+            "seed": config.seed,
+            "trials_per_task": config.trials,
+            "planned_pairs": [list(pair) for pair in config.planned_pairs()],
+            "planned_runs": config.planned_runs(),
+        },
+        "capabilities": {
+            "harness": {
+                "required": config.harness_version,
+                "observed": harness_version or None,
+                "state": harness_state,
+            },
+            "model": {
+                "required": config.model,
+                "state": model_state,
+                "substitution_allowed": False,
+            },
+        },
+        "limits": pilot_limits(config),
+        "verified": [
+            f"pilot configuration parsed and validated ({config.path})",
+            (
+                f"schedule is {len(config.planned_pairs())} matched pairs / "
+                f"{config.planned_runs()} runs"
+            ),
+        ]
+        + (["harness version matches the pin"] if harness_state == "verified" else [])
+        + (["model is listed by the harness"] if model_state == "available" else []),
+        "blockers": blockers,
+        "execution": {
+            "dry_run": config.commands.get("dry_run", ""),
+            "live": config.commands.get("live", ""),
+            "authorization": "ASEP_LIVE_EVAL=1",
+        },
+        "offline_dry_run": dry_run,
+        "readiness": "blocked" if problems else "ready-not-authorized",
+        "qualification": {
+            "ac14": "EXPERIMENTAL",
+            "note": (
+                "Pilot readiness is not empirical qualification: AC-14 needs authorized, "
+                "isolated, complete-accounting live evidence with a positive lower bound."
+            ),
+        },
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -509,12 +1169,15 @@ class RunRecord:
     env_fingerprint: str = ""
     fixture_hash: str = ""
     usage_complete: bool = False
+    usage_state: str = ""  # missing | partial | measured | estimated (E04)
     stream_complete: bool = True  # observed event stream vs truncated/interrupted
     token_semantics_verified: bool | None = None  # versioned provider evidence
     arm_config: str = ""  # baseline | asep-plugin; "" = no evidence
+    arm_config_verified: bool | None = None  # observed on disk, not from the label
     isolated: bool | None = None  # None = unknown evidence, never assumed
     oracle_intact: bool | None = None  # authoritative fixture unchanged
     optimization_evidence: tuple[tuple[str, str], ...] = ()  # (mechanism, state)
+    instrumentation_s: float = 0.0  # evidence collection outside the arm's wall time
     interrupted: bool = False
     synthetic: bool = False
     order_index: int = 0
@@ -776,10 +1439,21 @@ def _record_from_events(
     stream_complete: bool = True,
     token_semantics_verified: bool | None = None,
     arm_config: str = "",
+    arm_config_verified: bool | None = None,
+    instrumentation_s: float = 0.0,
 ) -> RunRecord:
     agg = aggregate_attempts(events)
     counted = agg.counted
     missing = agg.missing + (1 if counted == 0 and agg.missing == 0 else 0)
+    provenances = {event.provenance for event in events}
+    if not events:
+        usage_state = "missing"
+    elif "unavailable" in provenances or interrupted or not stream_complete or agg.missing:
+        usage_state = "partial"
+    elif "estimated" in provenances:
+        usage_state = "estimated"
+    else:
+        usage_state = "measured"
     return RunRecord(
         task_id=task.task_id,
         arm=arm,
@@ -793,18 +1467,55 @@ def _record_from_events(
         error=error,
         env_fingerprint=env_fingerprint,
         fixture_hash=fixture_hash,
-        # A partial stream stays incomplete even when it contains some
-        # measured token events (C06/D04).
-        usage_complete=(stream_complete and not interrupted and counted > 0 and agg.missing == 0),
+        # A complete-looking event stream is not complete usage: the provider
+        # semantics must also be verified for the recorded events (E04).
+        usage_complete=(
+            usage_state == "measured"
+            and token_semantics_verified is True
+            and agg.missing == 0
+            and counted > 0
+        ),
+        usage_state=usage_state,
         stream_complete=stream_complete and not interrupted,
         token_semantics_verified=token_semantics_verified,
         arm_config=arm_config,
+        arm_config_verified=arm_config_verified,
         isolated=None,  # subprocess + temp dir + timeout is not a sandbox
         oracle_intact=oracle_intact,
         optimization_evidence=optimization_evidence,
+        instrumentation_s=round(instrumentation_s, 4),
         interrupted=interrupted,
         order_index=order_index,
     )
+
+
+def _arm_configuration(workdir: Path, arm: str) -> tuple[str, bool]:
+    """Observe what is actually installed instead of trusting an arm label.
+
+    The native baseline must not have ASEP installed. The treatment arm must
+    have the plugin and its harness configuration. A mismatch is recorded as
+    evidence, never relabelled away.
+    """
+    plugin = workdir / ".opencode" / "plugins" / "asep"
+    config_file = workdir / "opencode.json"
+    try:
+        config_text = config_file.read_text(encoding="utf-8") if config_file.is_file() else ""
+    except OSError:
+        config_text = ""
+    asep_present = plugin.exists() or "asep" in config_text
+    if arm == "asep":
+        return ("asep-plugin" if asep_present else "baseline", asep_present)
+    return ("asep-plugin" if asep_present else "baseline", not asep_present)
+
+
+def _recover_exact(workspace: Path, ref: str) -> bytes | None:
+    """Actually invoke recovery; snapshot existence alone proves nothing."""
+    from asep.application import AsepService
+
+    result = AsepService(workspace).recover(ref)
+    if result.status != "ok" or result.data is None:
+        return None
+    return result.data
 
 
 def run_live(
@@ -816,12 +1527,14 @@ def run_live(
     env_fingerprint: str = "",
     order_index: int = 0,
     harness_version: str = "",
+    timeout_s: int = TIMEOUT_S,
 ) -> RunRecord:
     tmp = Path(tempfile.mkdtemp(prefix=f"asep-eval-{task.task_id}-{arm}-"))
     oracle_root = Path(tempfile.mkdtemp(prefix=f"asep-oracle-{task.task_id}-{arm}-"))
     run_id = f"{task.task_id}-{arm}-{trial}"
     started = time.time()
     arm_config = "baseline"
+    arm_config_verified: bool | None = None
     try:
         task.build(tmp)
         # Authoritative oracle fixtures live outside the model's writable
@@ -830,7 +1543,7 @@ def run_live(
         fixture_hash = _fixture_hash(tmp)
         if arm == "asep":
             install_asep_arm(tmp)
-            arm_config = "asep-plugin"
+        arm_config, arm_config_verified = _arm_configuration(tmp, arm)
         cmd = [
             "opencode",
             "--standalone",
@@ -841,7 +1554,7 @@ def run_live(
             "json",
             "-m",
             model,
-            task.prompt,
+            prompt_for(task, arm),
         ]
         env = {
             **os.environ,
@@ -855,7 +1568,7 @@ def run_live(
                 cwd=tmp,
                 capture_output=True,
                 text=True,
-                timeout=TIMEOUT_S,
+                timeout=timeout_s,
                 check=False,
                 env=env,
             )
@@ -872,6 +1585,11 @@ def run_live(
             parsed = parse_opencode_stream(partial, run_id)
             semantics = validate_token_semantics(parsed.events, harness_version)
             modified = _oracle_modified(tmp, oracle_root)
+            evidence_started = time.perf_counter()
+            evidence = _optimization_evidence(
+                arm, partial, tmp, tool_calls=parsed.tool_calls, task=task
+            )
+            instrumentation_s = time.perf_counter() - evidence_started
             return _record_from_events(
                 task,
                 arm,
@@ -887,12 +1605,12 @@ def run_live(
                 order_index=order_index,
                 interrupted=True,
                 oracle_intact=not modified,
-                optimization_evidence=_optimization_evidence(
-                    arm, partial, tmp, tool_calls=parsed.tool_calls
-                ),
+                optimization_evidence=evidence,
                 stream_complete=False,
                 token_semantics_verified=semantics.verified,
                 arm_config=arm_config,
+                arm_config_verified=arm_config_verified,
+                instrumentation_s=instrumentation_s,
             )
         wall = time.time() - started
         parsed = parse_opencode_stream(proc.stdout, run_id)
@@ -907,6 +1625,13 @@ def run_live(
         error = "" if proc.returncode == 0 else f"exit={proc.returncode}"
         if modified:
             error = (error + "; " if error else "") + f"oracle fixture modified: {modified}"
+        if arm_config_verified is False:
+            error = (error + "; " if error else "") + "arm configuration mismatch"
+        evidence_started = time.perf_counter()
+        evidence = _optimization_evidence(
+            arm, proc.stdout, tmp, tool_calls=parsed.tool_calls, task=task
+        )
+        instrumentation_s = time.perf_counter() - evidence_started
         return _record_from_events(
             task,
             arm,
@@ -920,12 +1645,12 @@ def run_live(
             fixture_hash=fixture_hash,
             order_index=order_index,
             oracle_intact=oracle_intact,
-            optimization_evidence=_optimization_evidence(
-                arm, proc.stdout, tmp, tool_calls=parsed.tool_calls
-            ),
+            optimization_evidence=evidence,
             stream_complete=parsed.complete,
             token_semantics_verified=semantics.verified,
             arm_config=arm_config,
+            arm_config_verified=arm_config_verified,
+            instrumentation_s=instrumentation_s,
         )
     except (OSError, RuntimeError) as exc:
         return RunRecord(
@@ -941,8 +1666,10 @@ def run_live(
             error=str(exc)[:300],
             env_fingerprint=env_fingerprint,
             usage_complete=False,
+            usage_state="missing",
             stream_complete=False,
             arm_config=arm_config,
+            arm_config_verified=arm_config_verified,
             isolated=None,
             order_index=order_index,
         )
@@ -969,16 +1696,31 @@ def _blob_digest(ref: object) -> str | None:
     return None
 
 
-def _optimization_evidence(
-    arm: str, stdout: str, workspace: Path, *, tool_calls: int = 0
-) -> tuple[tuple[str, str], ...]:
-    """Per-mechanism state from recorded decisions, never a binary guess.
+def _context_contains(workspace: Path, query: str, expected: tuple[str, ...]) -> bool:
+    """Independent fixture expectation: the required file (and symbol) is real."""
+    try:
+        from asep.application import AsepService
 
-    States: verified (transformation exercised and its effect checked),
-    bypass_intentional (admission correctly declined), unavailable (the
-    mechanism could not run), failure (it ran and produced invalid
+        bundle = AsepService(workspace).build_context(query=query)
+    except Exception:  # noqa: BLE001 - unverifiable context is not a pass
+        return False
+    for item in bundle.items:
+        if item.relpath in expected and (not query or query in item.body):
+            return True
+    return False
+
+
+def _optimization_evidence(
+    arm: str, stdout: str, workspace: Path, *, tool_calls: int = 0, task: Task | None = None
+) -> tuple[tuple[str, str], ...]:
+    """Per-event state from recorded decisions, never a binary guess.
+
+    States: verified (the event happened and its outcome was independently
+    checked), bypass_intentional (admission correctly declined), unavailable
+    (the mechanism could not run), failure (it ran and produced invalid
     evidence), unknown (no evidence either way). A correct bypass is not a
-    failure, and one mechanism's state is never generalized to another (D05).
+    failure, a nonempty context bundle is not adequate context, and a retained
+    snapshot is not successful recovery (D05/E03).
     """
     if arm != "asep":
         return ()
@@ -1009,37 +1751,78 @@ def _optimization_evidence(
         mechanism = str(event.get("mechanism") or "")
         if mechanism == "context_compilation":
             items = event.get("items")
-            note(mechanism, "verified" if isinstance(items, int) and items > 0 else "unknown")
+            relpaths = tuple(str(p) for p in event.get("relpaths") or ())
+            sufficiency = str(event.get("sufficiency") or "")
+            note(
+                "context_sufficiency",
+                "verified" if sufficiency == "sufficient_for_declared_scope" else "unknown",
+            )
+            expected = task.context_expects if task is not None else ()
+            invoked = isinstance(items, int) and items > 0
+            if not invoked:
+                note("context_compilation", "unknown")
+                note("context_delivery", "unknown")
+            elif not expected:
+                # Nonempty is not adequate: without an independent expectation
+                # delivery cannot be judged.
+                note("context_compilation", "unknown")
+                note("context_delivery", "unknown")
+            elif all(rel in relpaths for rel in expected) and _context_contains(
+                workspace, task.context_query if task else "", expected
+            ):
+                note("context_compilation", "verified")
+                note("context_delivery", "verified")
+            else:
+                note("context_compilation", "failure")
+                note("context_delivery", "failure")
         elif mechanism == "tool_output_reduction":
             action = str(event.get("action") or "")
             diagnostics = " ".join(str(d) for d in event.get("diagnostics") or ())
             recover_ref = event.get("recover_ref")
             if action == "transform":
                 digest = _blob_digest(recover_ref)
-                if store is not None and digest and store.get_blob(digest) is not None:
-                    note(mechanism, "verified")
-                    note("recovery", "verified")
+                blob = store.get_blob(digest) if store is not None and digest else None
+                original_sha = str(event.get("original_sha256") or "")
+                note("tool_output_reduction", "verified" if blob is not None else "failure")
+                if blob is not None and original_sha:
+                    note(
+                        "original_retained",
+                        "verified"
+                        if hashlib.sha256(blob).hexdigest() == original_sha
+                        else "failure",
+                    )
                 else:
-                    note(mechanism, "failure")
-                    if recover_ref:
+                    note("original_retained", "failure")
+                if recover_ref:
+                    recovered = _recover_exact(workspace, str(recover_ref))
+                    note("recovery_invoked", "verified")
+                    if (
+                        recovered is not None
+                        and blob is not None
+                        and recovered == blob
+                        and (
+                            not original_sha
+                            or hashlib.sha256(recovered).hexdigest() == original_sha
+                        )
+                    ):
+                        note("recovery", "verified")
+                    else:
                         note("recovery", "failure")
+                else:
+                    note("recovery", "unavailable")
             elif action == "pass":
                 if "retention failed" in diagnostics:
-                    note(mechanism, "failure")
+                    note("tool_output_reduction", "failure")
                 elif any(reason in diagnostics for reason in _BYPASS_REASONS):
-                    note(mechanism, "bypass_intentional")
+                    note("tool_output_reduction", "bypass_intentional")
                 else:
-                    note(mechanism, "unknown")
+                    note("tool_output_reduction", "unknown")
     if not states:
-        # A marker alone can be echoed: only a retained, verifiable original
-        # proves transformation. No decision log and no marker is unknown,
-        # unless tool calls happened and the plugin never produced evidence.
-        digests = re.findall(r"ref=blob:([0-9a-f]{64})", stdout)
-        if "asep-filtered:" in stdout and digests:
-            if store is not None and any(store.get_blob(d) is not None for d in digests):
-                note("tool_output_reduction", "verified")
-            else:
-                note("tool_output_reduction", "failure")
+        # A marker alone can be echoed; without a recorded decision it is not
+        # evidence of transformation or retention.
+        if "asep-filtered:" in stdout:
+            note("tool_output_reduction", "unavailable")
+            note("original_retained", "unknown")
         elif tool_calls > 0:
             note("tool_output_reduction", "unavailable")
         else:
@@ -1096,9 +1879,11 @@ class ArmSummary:
     missing_token_runs: int = 0
     tool_calls: int = 0
     wall_s_total: float = 0.0
+    instrumentation_s: float = 0.0
     tokens_per_accepted: float | None = None
     coverage: float = 0.0
     usage_complete: bool = False
+    usage_states: dict[str, int] = field(default_factory=dict)
 
     @classmethod
     def from_records(cls, records: list[RunRecord]) -> ArmSummary:
@@ -1107,6 +1892,11 @@ class ArmSummary:
         complete = [r for r in records if r.usage_complete and r.total_tokens is not None]
         complete_tokens = sum(r.total_tokens or 0 for r in complete)
         usage_complete = bool(records) and len(complete) == len(records)
+        usage_states = {
+            state: sum(1 for r in records if r.usage_state == state)
+            for state in ("missing", "partial", "measured", "estimated")
+            if any(r.usage_state == state for r in records)
+        }
         return cls(
             scheduled=len(records),
             accepted=accepted,
@@ -1116,12 +1906,14 @@ class ArmSummary:
             missing_token_runs=sum(1 for r in records if r.total_tokens is None),
             tool_calls=sum(r.tool_calls for r in records),
             wall_s_total=round(sum(r.wall_s for r in records), 3),
+            instrumentation_s=round(sum(r.instrumentation_s for r in records), 4),
             # An incomplete total is never reported as measured consumption.
             tokens_per_accepted=(
                 tokens_per_accepted(float(total), accepted) if usage_complete else None
             ),
             coverage=(len(complete) / len(records)) if records else 0.0,
             usage_complete=usage_complete,
+            usage_states=usage_states,
         )
 
 
@@ -1232,6 +2024,9 @@ def build_report(
     harness_version: str,
     planned_pairs: set[tuple[str, int]] | None = None,
     seed: int = DEFAULT_SEED,
+    pilot: PilotConfig | None = None,
+    interrupted: bool = False,
+    stop_reason: str = "",
 ) -> dict[str, Any]:
     """Report whose predicates are all derived from recorded evidence."""
     known_tasks = {t.task_id for t in TASKS}
@@ -1306,14 +2101,16 @@ def build_report(
     env_complete = bool(records) and all(r.env_fingerprint for r in records)
     env_match: bool | None = (len(fingerprints) == 1) if env_complete else None
 
-    # Configuration equivalence: within each matched pair the two arms must
-    # share fixture and environment, differing only by the ASEP plugin (D04).
+    # Configuration equivalence: within each matched pair the arms must share
+    # fixture and environment and differ only by an ASEP installation that was
+    # observed on disk, not inferred from an arm label (D04/E04).
     config_evidence = [r.arm_config for r in records]
+    observed_config = [r.arm_config_verified for r in records if not r.synthetic]
     if not records or any(not value for value in config_evidence):
         configuration_equivalent: bool | None = None
     else:
-        config_mismatch = False
-        config_incomplete = False
+        config_mismatch = any(flag is False for flag in observed_config)
+        config_incomplete = any(flag is None for flag in observed_config)
         for group in observed.values():
             by_arm = {r.arm: r for r in group}
             if set(by_arm) != {"native", "asep"}:
@@ -1464,19 +2261,104 @@ def build_report(
     if overall_saving is None or overall_saving <= 0:
         blockers.append("no_demonstrated_token_reduction")
 
+    uncertainty_tri: bool | None = (
+        True if uncertainty_ok else (False if saving_ci is not None else None)
+    )
+    blocker_details: list[dict[str, Any]] = []
+
+    def detail(predicate: str, state: str, reason: str) -> None:
+        if state != "ok":
+            blocker_details.append({"predicate": predicate, "state": state, "reason": reason})
+
+    detail(
+        "security",
+        _tri(security),
+        "a subprocess with a temp dir and timeout is not a sandbox; bubblewrap is "
+        "available on this host but not validated for live model runs, so isolation "
+        "is unknown rather than claimed",
+    )
+    detail(
+        "token_semantics",
+        _tri(token_semantics),
+        f"subset semantics for {TOKEN_SEMANTICS_DOC['version']} are validated only "
+        "from versioned, exercised provider events",
+    )
+    detail(
+        "configuration_equivalent",
+        _tri(configuration_equivalent),
+        "arm configuration must be observed on disk and match within each matched pair",
+    )
+    detail(
+        "optimization_exercised",
+        _tri(optimization_exercised),
+        "each applicable task's targeted mechanism needs verified evidence; a correct "
+        "bypass is accepted only on a declared bypass workload",
+    )
+    detail(
+        "uncertainty",
+        _tri(uncertainty_tri),
+        "the paired bootstrap CI lower bound must be positive; a point estimate is not uncertainty",
+    )
+    if not coverage_complete:
+        blocker_details.append(
+            {
+                "predicate": "usage_accounting",
+                "state": "unknown",
+                "reason": "complete provider usage is required; missing, partial and "
+                "estimated usage stay distinct and block coverage",
+            }
+        )
+
     conclusion = (
         "pilot-scale sample: no statistical significance claimed"
         if small_n
         else "multi-trial paired sample; see per-task strata before claiming eligibility"
     )
-    uncertainty_tri: bool | None = (
-        True if uncertainty_ok else (False if saving_ci is not None else None)
-    )
+    pilot_tasks = list(pilot.tasks) if pilot is not None else [t.task_id for t in TASKS]
     return {
         "kind": "asep-paired-evaluation",
         "mode": mode,
         "model": model,
         "harness_version": harness_version,
+        "design": {
+            "scope": pilot.scope if pilot is not None else "full",
+            "qualification_scope": (
+                "pilot only: these workloads are a small sample, not a qualification "
+                "of every supported workload"
+                if pilot is not None and pilot.scope == "pilot"
+                else "full declared workload set"
+            ),
+            "pilot_tasks": pilot_tasks,
+            "experiments": {
+                "whole_system": {
+                    "contrast": "native vs native+asep",
+                    "primary_metric": (
+                        "total attributable tokens (failed attempts included) / "
+                        "accepted completed tasks"
+                    ),
+                    "arm_order": "seeded balanced per (task, trial)",
+                },
+                "mechanism_evidence": {
+                    "generalizes_to_architecture": False,
+                    "note": (
+                        "per-mechanism states describe that mechanism only; they are "
+                        "not an architecture-wide ablation"
+                    ),
+                    "per_task": {
+                        task.task_id: {
+                            "targets": list(task.optimization_targets),
+                            "expect_bypass": task.expect_bypass,
+                            "asep_states": [
+                                dict(r.optimization_evidence)
+                                for r in records
+                                if r.arm == "asep" and r.task_id == task.task_id
+                            ],
+                        }
+                        for task in TASKS
+                    },
+                },
+            },
+        },
         "runtime": {
             "harness_version": harness_version,
             "harness_version_known": bool(harness_version)
@@ -1488,12 +2370,22 @@ def build_report(
         "token_semantics": {
             **OPENCODE_TOKEN_SEMANTICS,
             "harness_version": harness_version,
-            "verified_against_harness": harness_version if token_semantics is True else None,
+            "documented_version": TOKEN_SEMANTICS_DOC["version"],
+            "source": TOKEN_SEMANTICS_DOC["source"],
+            "validated_subsets": TOKEN_SEMANTICS_DOC["validated_subsets"],
+            "unvalidated_claims": TOKEN_SEMANTICS_DOC["unvalidated_claims"],
+            "verified_against_harness": (
+                harness_version
+                if token_semantics is True
+                and _version_token(harness_version)
+                == _version_token(str(TOKEN_SEMANTICS_DOC["version"]))
+                else None
+            ),
             "verification": _tri(token_semantics),
             "note": (
                 "opencode --format json step_finish part.tokens; input/output are "
                 "totals that include their recorded subsets. Subset relationships "
-                "count as validated only from versioned observed events (D04); "
+                "count as validated only from versioned observed events (D04/E04); "
                 "otherwise totals stay unverified."
             ),
         },
@@ -1506,9 +2398,27 @@ def build_report(
             "malformed_pairs": [list(k) for k in malformed_pairs],
             "unknown_task_ids": unknown_tasks,
             "seed": seed,
+            "interrupted": interrupted,
+            "stop_reason": stop_reason,
         },
         "tasks": tasks,
         "records": [asdict(r) for r in records],
+        "instrumentation": {
+            "total_s": round(sum(r.instrumentation_s for r in records), 4),
+            "basis": (
+                "post-run evidence collection (decision log, retention and recovery "
+                "checks); excluded from each arm's wall time"
+            ),
+        },
+        "pilot": (
+            {
+                "configuration": pilot.summary(),
+                "limits": pilot_limits(pilot),
+                "authorized": False,
+            }
+            if pilot is not None
+            else None
+        ),
         "overall": {
             "native": asdict(native_all),
             "asep": asdict(asep_all),
@@ -1557,19 +2467,22 @@ def build_report(
             ),
         },
         "ac14_blockers": blockers,
+        "blocker_details": blocker_details,
         "conclusion": conclusion,
         # Every required predicate must be demonstrated, not assumed (B07/C06).
         "ac14": "EXPERIMENTAL" if blockers else "DEMONSTRATED",
     }
 
 
-def _dry_run_records(seed: int = DEFAULT_SEED) -> list[RunRecord]:
+def _dry_run_records(
+    seed: int = DEFAULT_SEED, *, tasks: list[Task] | None = None, trials: int = 1
+) -> list[RunRecord]:
     """Validate fixtures/oracles/aggregation without any model call."""
     records: list[RunRecord] = []
     tmp = Path(tempfile.mkdtemp(prefix="asep-eval-dry-"))
     order_index = 0
     try:
-        for task in TASKS:
+        for task in tasks if tasks is not None else list(TASKS):
             pristine = tmp / f"{task.task_id}-pristine"
             pristine.mkdir()
             task.build(pristine)
@@ -1580,135 +2493,285 @@ def _dry_run_records(seed: int = DEFAULT_SEED) -> list[RunRecord]:
             fixture_hash = _fixture_hash(solved)
             text = task.golden(solved)
             assert task.oracle(solved, text, None), task.task_id
-            for arm, base in (("native", 10_000), ("asep", 8_000)):
-                records.append(
-                    RunRecord(
-                        task_id=task.task_id,
-                        arm=arm,
-                        trial=0,
-                        correct=True,
-                        total_tokens=base,
-                        coverage_events=2,
-                        missing_events=0,
-                        tool_calls=1,
-                        wall_s=0.01,
-                        env_fingerprint="dry-run-not-measured",
-                        fixture_hash=fixture_hash,
-                        usage_complete=True,
-                        arm_config="asep-plugin" if arm == "asep" else "baseline",
-                        isolated=None,
-                        oracle_intact=True,
-                        optimization_evidence=(
-                            (("tool_output_reduction", "verified"),) if arm == "asep" else ()
-                        ),
-                        synthetic=True,
-                        order_index=order_index,
+            for trial in range(trials):
+                for arm, base in (("native", 10_000), ("asep", 8_000)):
+                    records.append(
+                        RunRecord(
+                            task_id=task.task_id,
+                            arm=arm,
+                            trial=trial,
+                            correct=True,
+                            total_tokens=base,
+                            coverage_events=2,
+                            missing_events=0,
+                            tool_calls=1,
+                            wall_s=0.01,
+                            env_fingerprint="dry-run-not-measured",
+                            fixture_hash=fixture_hash,
+                            usage_complete=True,
+                            usage_state="measured",
+                            arm_config="asep-plugin" if arm == "asep" else "baseline",
+                            arm_config_verified=True,
+                            isolated=None,
+                            oracle_intact=True,
+                            optimization_evidence=(
+                                (("tool_output_reduction", "verified"),) if arm == "asep" else ()
+                            ),
+                            synthetic=True,
+                            order_index=order_index,
+                        )
                     )
-                )
-                order_index += 1
+                    order_index += 1
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     _ = seed
     return records
 
 
+def _probe_harness_version() -> str:
+    try:
+        proc = subprocess.run(
+            ["opencode", "--version"], capture_output=True, text=True, timeout=10, check=False
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return "opencode unavailable"
+    return proc.stdout.strip() or "opencode unavailable"
+
+
+def _available_models() -> list[str] | None:
+    """Models the harness itself lists; None means availability is unknown."""
+    try:
+        proc = subprocess.run(
+            ["opencode", "models"], capture_output=True, text=True, timeout=20, check=False
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    models = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    return models or None
+
+
+def _emit(payload: dict[str, Any], out: str) -> None:
+    text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    if out:
+        path = Path(out)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    print(text)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dry-run", action="store_true", help="validate infra; no model calls")
-    parser.add_argument("--trials", type=int, default=1)
-    parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
-    parser.add_argument("--model", default=os.environ.get("ASEP_EVAL_MODEL", ""))
-    parser.add_argument("--out", default="")
-    parser.add_argument("--tasks", default="", help="comma-separated task ids (default: all)")
+    parser.add_argument("--pilot", default="", help="authoritative pilot TOML configuration")
     parser.add_argument(
-        "--max-total-tokens", type=int, default=0, help="stop the live schedule past this spend"
+        "--readiness-report",
+        action="store_true",
+        help="emit the machine-readable pilot readiness report (requires --pilot)",
+    )
+    parser.add_argument("--trials", type=int, default=None)
+    parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--model", default=None)
+    parser.add_argument("--out", default="")
+    parser.add_argument("--tasks", default=None, help="comma-separated task ids (default: all)")
+    parser.add_argument(
+        "--max-total-tokens", type=int, default=None, help="stop the live schedule past this spend"
     )
     parser.add_argument(
-        "--max-wall-seconds", type=int, default=0, help="stop the live schedule after this time"
+        "--max-wall-seconds", type=int, default=None, help="stop the live schedule after this time"
     )
     args = parser.parse_args(argv)
 
+    pilot: PilotConfig | None = None
+    if args.pilot:
+        try:
+            pilot = load_pilot_config(Path(args.pilot))
+        except PilotConfigError as exc:
+            print(f"invalid pilot config: {exc}", file=sys.stderr)
+            return 2
+
+    version = _probe_harness_version()
+
+    if args.readiness_report:
+        if pilot is None:
+            print("--readiness-report requires --pilot", file=sys.stderr)
+            return 2
+        available = _available_models()
+        selected = [t for t in TASKS if t.task_id in set(pilot.tasks)]
+        dry_state = "not-run"
+        try:
+            dry_records = _dry_run_records(seed=pilot.seed, tasks=selected, trials=pilot.trials)
+            dry_report = build_report(
+                dry_records,
+                model="dry-run-synthetic",
+                mode="dry-run",
+                harness_version=version,
+                planned_pairs={(r.task_id, r.trial) for r in dry_records},
+                seed=pilot.seed,
+                pilot=pilot,
+            )
+            dry_state = f"pass (ac14={dry_report['ac14']})"
+        except Exception as exc:  # noqa: BLE001 - a failed validation is reported, not hidden
+            dry_state = f"fail: {exc}"
+        report = pilot_readiness(
+            pilot,
+            harness_version=version,
+            available_models=available,
+            opencode_available=version != "opencode unavailable",
+            dry_run=dry_state,
+        )
+        _emit(report, args.out)
+        return 0
+
+    def resolve(name: str, cli: Any, configured: Any, fallback: Any) -> Any:
+        if pilot is None:
+            return cli if cli is not None else fallback
+        if cli is not None and cli != configured:
+            raise PilotConfigError(f"--{name} {cli!r} conflicts with pilot config {configured!r}")
+        return configured
+
     try:
-        version = subprocess.run(
-            ["opencode", "--version"], capture_output=True, text=True, timeout=10, check=False
-        ).stdout.strip()
-    except (OSError, subprocess.TimeoutExpired):
-        version = "opencode unavailable"
+        trials = resolve("trials", args.trials, pilot.trials if pilot else None, 1)
+        seed = resolve("seed", args.seed, pilot.seed if pilot else None, DEFAULT_SEED)
+        model = resolve(
+            "model",
+            args.model if args.model is not None else (os.environ.get("ASEP_EVAL_MODEL") or None),
+            pilot.model if pilot else None,
+            os.environ.get("ASEP_EVAL_MODEL", ""),
+        )
+        max_total_tokens = resolve(
+            "max-total-tokens",
+            args.max_total_tokens,
+            pilot.max_total_tokens if pilot else None,
+            0,
+        )
+        max_wall_seconds = resolve(
+            "max-wall-seconds",
+            args.max_wall_seconds,
+            pilot.max_wall_seconds if pilot else None,
+            0,
+        )
+        tasks_arg = resolve("tasks", args.tasks, ",".join(pilot.tasks) if pilot else None, "")
+    except PilotConfigError as exc:
+        print(f"invalid invocation: {exc}", file=sys.stderr)
+        return 2
+
+    wanted = {t.strip() for t in str(tasks_arg).split(",") if t.strip()}
+    selected = [t for t in TASKS if not wanted or t.task_id in wanted]
+    if pilot is not None:
+        # Config order is authoritative for the persisted schedule.
+        by_id = {t.task_id: t for t in TASKS}
+        selected = [by_id[task_id] for task_id in pilot.tasks]
 
     if args.dry_run:
-        records = _dry_run_records(seed=args.seed)
+        records = _dry_run_records(seed=seed, tasks=selected, trials=trials)
         report = build_report(
             records,
             model="dry-run-synthetic",
             mode="dry-run",
             harness_version=version,
-            planned_pairs={(t.task_id, 0) for t in TASKS},
-            seed=args.seed,
+            planned_pairs={(r.task_id, r.trial) for r in records},
+            seed=seed,
+            pilot=pilot,
         )
-    else:
-        if os.environ.get("ASEP_LIVE_EVAL") != "1":
+        # A dry run never writes the configured live artifact destination.
+        _emit(report, args.out)
+        return 0
+
+    if os.environ.get("ASEP_LIVE_EVAL") != "1":
+        print(
+            "refusing live evaluation: set ASEP_LIVE_EVAL=1 (explicit authorization) "
+            "and --model / ASEP_EVAL_MODEL, or use --dry-run",
+            file=sys.stderr,
+        )
+        return 2
+    if not model:
+        print("refusing live evaluation: --model / ASEP_EVAL_MODEL required", file=sys.stderr)
+        return 2
+    if pilot is not None:
+        problems = pilot_capability_problems(
+            pilot,
+            harness_version=version,
+            available_models=_available_models(),
+            opencode_available=version != "opencode unavailable",
+        )
+        if problems:
+            print("refusing live pilot:\n- " + "\n- ".join(problems), file=sys.stderr)
+            return 2
+        if args.out and args.out != pilot.out:
             print(
-                "refusing live evaluation: set ASEP_LIVE_EVAL=1 (explicit authorization) "
-                "and ASEP_EVAL_MODEL, or use --dry-run",
+                f"refusing: live artifacts go to the configured destination {pilot.out}",
                 file=sys.stderr,
             )
             return 2
-        if not args.model:
-            print("refusing live evaluation: --model / ASEP_EVAL_MODEL required", file=sys.stderr)
-            return 2
-        wanted = {t.strip() for t in args.tasks.split(",") if t.strip()}
-        selected = [t for t in TASKS if not wanted or t.task_id in wanted]
-        fingerprint = _env_fingerprint(args.model, version, args.seed)
+
+    fingerprint = _env_fingerprint(str(model), version, seed)
+    interrupted = False
+    stop_reason = ""
+    if pilot is not None:
+        outcome = _execute_schedule(
+            pilot,
+            selected,
+            run_fn=run_live,
+            model=str(model),
+            env_fingerprint=fingerprint,
+            harness_version=version,
+            out_path=Path(pilot.out),
+        )
+        records = outcome.records
+        interrupted = outcome.interrupted
+        stop_reason = outcome.stop_reason
+        if stop_reason:
+            # Missing pairs stay visible in the schedule; the report is not
+            # silently completed or rerun toward a nicer interval.
+            print(f"stopped early: {stop_reason}", file=sys.stderr)
+        if interrupted:
+            print("interrupted: completed records were persisted", file=sys.stderr)
+    else:
         records = []
         order_index = 0
         started = time.time()
-        budget_stop = ""
         for task in selected:
-            if budget_stop:
+            if stop_reason:
                 break
-            for trial in range(args.trials):
-                if budget_stop:
+            for trial in range(trials):
+                if stop_reason:
                     break
-                for arm in _arm_order(args.seed, task.task_id, trial):
+                for arm in _arm_order(seed, task.task_id, trial):
                     spent = sum(r.total_tokens or 0 for r in records)
-                    if args.max_total_tokens and spent >= args.max_total_tokens:
-                        budget_stop = f"token budget reached ({spent})"
+                    if max_total_tokens and spent >= max_total_tokens:
+                        stop_reason = f"token threshold reached ({spent})"
                         break
-                    if args.max_wall_seconds and time.time() - started >= args.max_wall_seconds:
-                        budget_stop = "wall-time budget reached"
+                    if max_wall_seconds and time.time() - started >= max_wall_seconds:
+                        stop_reason = "wall-time budget reached"
                         break
                     records.append(
                         run_live(
                             task,
                             arm,
                             trial,
-                            args.model,
+                            str(model),
                             env_fingerprint=fingerprint,
                             order_index=order_index,
                             harness_version=version,
                         )
                     )
                     order_index += 1
-        if budget_stop:
-            # Missing pairs stay visible in the schedule; the report is not
-            # silently completed or rerun toward a nicer interval.
-            print(f"stopped early: {budget_stop}", file=sys.stderr)
-        report = build_report(
-            records,
-            model=args.model,
-            mode="live",
-            harness_version=version,
-            planned_pairs={
-                (task.task_id, trial) for task in selected for trial in range(args.trials)
-            },
-            seed=args.seed,
-        )
 
-    payload = json.dumps(report, indent=2, sort_keys=True) + "\n"
-    if args.out:
-        Path(args.out).write_text(payload, encoding="utf-8")
-    print(payload)
-    return 0
+    report = build_report(
+        records,
+        model=str(model),
+        mode="live",
+        harness_version=version,
+        planned_pairs={(task.task_id, trial) for task in selected for trial in range(trials)},
+        seed=seed,
+        pilot=pilot,
+        interrupted=interrupted,
+        stop_reason=stop_reason,
+    )
+    _emit(report, pilot.out if pilot is not None else args.out)
+    return 130 if interrupted else 0
 
 
 if __name__ == "__main__":

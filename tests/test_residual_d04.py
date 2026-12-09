@@ -53,6 +53,7 @@ def record(
         arm_config=arm_config
         if arm_config is not None
         else ("asep-plugin" if arm == "asep" else "baseline"),
+        arm_config_verified=True,
         isolated=None,
         oracle_intact=True,
         optimization_evidence=((("tool_output_reduction", "verified"),) if arm == "asep" else ()),
@@ -144,7 +145,7 @@ def test_d04_token_semantics_need_version_and_exercised_evidence() -> None:
     ]
     unversioned = ev.validate_token_semantics(events, "")
     assert unversioned.verified is False
-    verified = ev.validate_token_semantics(events, "1.2.3")
+    verified = ev.validate_token_semantics(events, str(ev.TOKEN_SEMANTICS_DOC["version"]))
     assert verified.verified is True
     violating = [
         ev.UsageEvent(
@@ -156,7 +157,10 @@ def test_d04_token_semantics_need_version_and_exercised_evidence() -> None:
             cached_input_tokens=4,
         )
     ]
-    assert ev.validate_token_semantics(violating, "1.2.3").verified is False
+    assert (
+        ev.validate_token_semantics(violating, str(ev.TOKEN_SEMANTICS_DOC["version"])).verified
+        is False
+    )
 
 
 def test_d04_unverified_token_semantics_blocks_coverage() -> None:

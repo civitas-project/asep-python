@@ -110,6 +110,7 @@ def _record(
         usage_complete=tokens is not None,
         token_semantics_verified=True if tokens is not None else None,
         arm_config="asep-plugin" if arm == "asep" else "baseline",
+        arm_config_verified=True,
         isolated=True,
         oracle_intact=True,
         optimization_evidence=optimization_evidence,

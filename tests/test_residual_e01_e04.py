@@ -1,0 +1,613 @@
+"""E01-E04: executable pilot, fair baseline, mechanism evidence, measurement.
+
+Independent expectations: the pilot configuration is validated and enforced
+(not merely documented); both arms get the same objective with ASEP available
+only as the treatment; mechanism evidence names the event it actually proved;
+and usage/configuration states are never promoted from a valid-looking stream
+or an arm label.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+from asep.application import AsepService
+from asep.storage import WorkspaceStore
+
+REPO = Path(__file__).resolve().parent.parent
+PILOT = REPO / "benchmarks" / "pilot.toml"
+
+_spec = importlib.util.spec_from_file_location(
+    "eval_paired_e01_e04", REPO / "benchmarks" / "eval_paired.py"
+)
+assert _spec is not None and _spec.loader is not None
+ev = importlib.util.module_from_spec(_spec)
+sys.modules[_spec.name] = ev
+_spec.loader.exec_module(ev)
+
+
+def pilot_text() -> str:
+    return PILOT.read_text(encoding="utf-8")
+
+
+def write_pilot(tmp_path: Path, text: str) -> Path:
+    path = tmp_path / "pilot.toml"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def record(
+    task_id: str,
+    arm: str,
+    trial: int = 0,
+    *,
+    tokens: int | None = 1000,
+    usage_complete: bool = True,
+    token_semantics_verified: bool | None = True,
+    arm_config: str | None = None,
+    arm_config_verified: bool | None = True,
+    instrumentation_s: float = 0.0,
+) -> ev.RunRecord:
+    return ev.RunRecord(
+        task_id=task_id,
+        arm=arm,
+        trial=trial,
+        correct=True,
+        total_tokens=tokens,
+        coverage_events=1 if tokens is not None else 0,
+        missing_events=0 if usage_complete else 1,
+        tool_calls=1,
+        wall_s=1.0,
+        env_fingerprint="fp",
+        fixture_hash=task_id,
+        usage_complete=usage_complete and tokens is not None,
+        token_semantics_verified=token_semantics_verified,
+        arm_config=arm_config
+        if arm_config is not None
+        else ("asep-plugin" if arm == "asep" else "baseline"),
+        arm_config_verified=arm_config_verified,
+        isolated=None,
+        oracle_intact=True,
+        optimization_evidence=((("tool_output_reduction", "verified"),) if arm == "asep" else ()),
+        instrumentation_s=instrumentation_s,
+    )
+
+
+# -- E01: executable pilot configuration -------------------------------------
+
+
+def test_e01_pilot_config_is_authoritative_and_scheduled() -> None:
+    cfg = ev.load_pilot_config(PILOT)
+    assert cfg.harness == "opencode"
+    assert cfg.harness_version == "v2.4.5"
+    assert cfg.model == "opencode/tinsel-alpha-free"
+    assert cfg.trials == 3
+    assert cfg.seed == 20261208
+    assert set(cfg.tasks) == {
+        "explore-components",
+        "investigate-failure",
+        "recover-evidence",
+        "compile-context",
+    }
+    assert len(cfg.planned_pairs()) == len(cfg.tasks) * cfg.trials
+    assert cfg.planned_runs() == 2 * len(cfg.planned_pairs())
+    assert cfg.out.endswith(".json")
+    assert cfg.scope == "pilot"
+
+
+def test_e01_config_rejects_unknown_task(tmp_path: Path) -> None:
+    bad = pilot_text().replace(
+        '  "compile-context",      # context compilation\n',
+        '  "compile-context",      # context compilation\n  "ghost-task",\n',
+    )
+    with pytest.raises(ev.PilotConfigError, match="unknown task"):
+        ev.load_pilot_config(write_pilot(tmp_path, bad))
+
+
+def test_e01_config_rejects_invalid_trials_and_stop_rule(tmp_path: Path) -> None:
+    with pytest.raises(ev.PilotConfigError, match="trials_per_task"):
+        ev.load_pilot_config(
+            write_pilot(
+                tmp_path, pilot_text().replace("trials_per_task = 3", "trials_per_task = 0")
+            )
+        )
+    bad_rule = pilot_text().replace(
+        '  "configuration_mismatch",\n', '  "configuration_mismatch",\n  "when_it_looks_nice",\n'
+    )
+    with pytest.raises(ev.PilotConfigError, match="stop rule"):
+        ev.load_pilot_config(write_pilot(tmp_path, bad_rule))
+
+
+def test_e01_harness_version_mismatch_is_rejected() -> None:
+    cfg = ev.load_pilot_config(PILOT)
+    problems = ev.pilot_capability_problems(
+        cfg, harness_version="v9.9.9", available_models=[cfg.model], opencode_available=True
+    )
+    assert any("harness version" in problem for problem in problems)
+    assert (
+        ev.pilot_capability_problems(
+            cfg,
+            harness_version="opencode v2.4.5",
+            available_models=[cfg.model],
+            opencode_available=True,
+        )
+        == []
+    )
+
+
+def test_e01_unavailable_model_is_rejected_without_substitution() -> None:
+    cfg = ev.load_pilot_config(PILOT)
+    problems = ev.pilot_capability_problems(
+        cfg, harness_version="v2.4.5", available_models=["other/model"], opencode_available=True
+    )
+    assert any("tinsel-alpha-free" in problem for problem in problems)
+    assert any("substitution" in problem for problem in problems)
+
+
+def test_e01_resource_limits_distinguish_hard_and_soft() -> None:
+    cfg = ev.load_pilot_config(PILOT)
+    limits = ev.pilot_limits(cfg)
+    assert limits["enforcement"]["strict_token_cap"] is False
+    assert "soft" in limits["enforcement"]["max_total_tokens"].lower()
+    assert "hard" in limits["enforcement"]["run_timeout_s"].lower()
+    assert limits["hard"]["run_timeout_s"] == cfg.timeout_s
+    assert limits["soft"]["max_total_tokens"] == cfg.max_total_tokens
+
+
+def test_e01_budget_exhaustion_stops_scheduling() -> None:
+    cfg = ev.load_pilot_config(PILOT)
+    spent = [record("explore-components", "native", tokens=cfg.max_total_tokens)]
+    assert "token" in ev._budget_stop_reason(spent, cfg, elapsed_s=0.0, scheduled=1).lower()
+    assert (
+        "wall"
+        in ev._budget_stop_reason([], cfg, elapsed_s=cfg.max_wall_seconds + 1, scheduled=0).lower()
+    )
+    assert (
+        "trial" in ev._budget_stop_reason([], cfg, elapsed_s=0.0, scheduled=cfg.max_trials).lower()
+    )
+    assert ev._budget_stop_reason([], cfg, elapsed_s=0.0, scheduled=0) == ""
+
+
+def test_e01_accounting_unavailable_stops_scheduling() -> None:
+    cfg = ev.load_pilot_config(PILOT)
+    incomplete = record("explore-components", "native", tokens=None, usage_complete=False)
+    assert ev._rule_stop_reason([incomplete], cfg) == "accounting unavailable"
+    assert ev._rule_stop_reason([record("explore-components", "native")], cfg) == ""
+
+
+def test_e01_interruption_persists_records_incrementally(tmp_path: Path) -> None:
+    cfg = ev.load_pilot_config(PILOT)
+    out = tmp_path / "pilot.json"
+    calls = {"n": 0}
+
+    def run_fn(task, arm, trial, model, **kwargs):  # type: ignore[no-untyped-def]
+        calls["n"] += 1
+        if calls["n"] == 3:
+            raise KeyboardInterrupt
+        return record(task.task_id, arm, trial)
+
+    outcome = ev._execute_schedule(
+        cfg,
+        [ev.TASKS[0]],
+        run_fn=run_fn,
+        model="m",
+        env_fingerprint="fp",
+        harness_version="v2.4.5",
+        out_path=out,
+    )
+    assert outcome.interrupted is True
+    records_path = tmp_path / "pilot.json.records.jsonl"
+    lines = records_path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2
+    assert json.loads(lines[0])["task_id"] == ev.TASKS[0].task_id
+    schedule = json.loads((tmp_path / "pilot.json.schedule.json").read_text(encoding="utf-8"))
+    assert schedule["planned_pairs"] == [[ev.TASKS[0].task_id, trial] for trial in range(3)]
+
+
+def test_e01_cli_rejects_conflicting_pilot_arguments() -> None:
+    assert ev.main(["--dry-run", "--pilot", str(PILOT), "--trials", "1"]) == 2
+
+
+def test_e01_dry_run_validates_the_actual_pilot_schedule(tmp_path: Path) -> None:
+    cfg = ev.load_pilot_config(PILOT)
+    out = tmp_path / "dry.json"
+    assert ev.main(["--dry-run", "--pilot", str(PILOT), "--out", str(out)]) == 0
+    report = json.loads(out.read_text(encoding="utf-8"))
+    assert report["mode"] == "dry-run"
+    assert report["design"]["scope"] == "pilot"
+    assert len(report["schedule"]["planned_pairs"]) == len(cfg.planned_pairs())
+    assert report["pilot"]["configuration"]["model"] == cfg.model
+    assert report["ac14"] == "EXPERIMENTAL"
+
+
+def test_e01_readiness_report_is_machine_readable() -> None:
+    cfg = ev.load_pilot_config(PILOT)
+    report = ev.pilot_readiness(
+        cfg,
+        harness_version="opencode v2.4.5",
+        available_models=[cfg.model],
+        opencode_available=True,
+        dry_run="pass",
+    )
+    assert report["kind"] == "asep-pilot-readiness"
+    assert report["readiness"] == "ready-not-authorized"
+    assert report["qualification"]["ac14"] == "EXPERIMENTAL"
+    assert report["capabilities"]["harness"]["state"] == "verified"
+    assert report["capabilities"]["model"]["state"] == "available"
+    assert report["capabilities"]["model"]["substitution_allowed"] is False
+    assert len(report["schedule"]["planned_pairs"]) == len(cfg.planned_pairs())
+    blocker_ids = {blocker["id"] for blocker in report["blockers"]}
+    assert {"isolation_unvalidated", "live_evaluation_not_authorized"} <= blocker_ids
+    assert report["execution"]["authorization"] == "ASEP_LIVE_EVAL=1"
+    assert report["repository"]["fingerprint"]
+
+
+# -- E02: fair native baseline ------------------------------------------------
+
+
+def test_e02_compile_context_does_not_require_asep_in_native_arm() -> None:
+    task = next(t for t in ev.TASKS if t.task_id == "compile-context")
+    native = ev.prompt_for(task, "native")
+    asep = ev.prompt_for(task, "asep")
+    assert "asep" not in native.lower()
+    assert native == task.prompt
+    assert asep.startswith(task.prompt)
+    assert "asep" in asep.lower()
+
+
+def test_e02_recovery_prompt_does_not_require_asep_in_native_arm() -> None:
+    task = next(t for t in ev.TASKS if t.task_id == "recover-evidence")
+    assert "asep" not in ev.prompt_for(task, "native").lower()
+    assert "asep" in ev.prompt_for(task, "asep").lower()
+
+
+def test_e02_arm_configuration_is_observed_not_labelled(tmp_path: Path) -> None:
+    native = tmp_path / "native"
+    native.mkdir()
+    assert ev._arm_configuration(native, "native") == ("baseline", True)
+    treated = tmp_path / "treated"
+    treated.mkdir()
+    ev.install_asep_arm(treated)
+    assert ev._arm_configuration(treated, "asep") == ("asep-plugin", True)
+    # A "native" arm that actually has ASEP installed is a configuration
+    # mismatch, not a label to be trusted.
+    assert ev._arm_configuration(treated, "native") == ("asep-plugin", False)
+
+
+def test_e02_pilot_scope_is_explicit_and_not_full_qualification() -> None:
+    cfg = ev.load_pilot_config(PILOT)
+    selected = [t for t in ev.TASKS if t.task_id in set(cfg.tasks)]
+    records = ev._dry_run_records(seed=cfg.seed, tasks=selected, trials=1)
+    report = ev.build_report(
+        records,
+        model="dry-run-synthetic",
+        mode="dry-run",
+        harness_version="v2.4.5",
+        planned_pairs={(r.task_id, r.trial) for r in records},
+        seed=cfg.seed,
+        pilot=cfg,
+    )
+    assert report["design"]["scope"] == "pilot"
+    assert "pilot" in report["design"]["qualification_scope"].lower()
+    assert set(report["design"]["pilot_tasks"]) == set(cfg.tasks)
+
+
+def test_e02_whole_system_and_mechanism_evidence_are_separate() -> None:
+    report = ev.build_report(
+        ev._dry_run_records(), model="dry-run-synthetic", mode="dry-run", harness_version="v"
+    )
+    experiments = report["design"]["experiments"]
+    assert experiments["whole_system"]["contrast"] == "native vs native+asep"
+    assert "attributable tokens" in experiments["whole_system"]["primary_metric"]
+    assert experiments["mechanism_evidence"]["generalizes_to_architecture"] is False
+    assert experiments["mechanism_evidence"]["per_task"]
+
+
+# -- E03: meaningful mechanism evidence --------------------------------------
+
+
+def _context_task(**overrides: object) -> ev.Task:
+    defaults: dict[str, object] = {
+        "task_id": "ctx-check",
+        "family": "repository_exploration",
+        "prompt": "",
+        "build": lambda _root: None,
+        "oracle": lambda _r, _t, _o: True,
+        "golden": lambda _r: "",
+        "representative": True,
+        "optimization_targets": ("context_compilation",),
+        "context_query": "calculate_discount",
+        "context_expects": ("pkg/pricing.py",),
+    }
+    defaults.update(overrides)
+    return ev.Task(**defaults)  # type: ignore[arg-type]
+
+
+def _indexed_workspace(tmp_path: Path) -> Path:
+    root = tmp_path / "ws"
+    (root / "pkg").mkdir(parents=True)
+    (root / "pkg" / "pricing.py").write_text(
+        "def calculate_discount(price, pct):\n    return price * (1 - pct / 100)\n",
+        encoding="utf-8",
+    )
+    (root / "pkg" / "reporting.py").write_text("def render(rows):\n    return str(rows)\n")
+    AsepService(root).index()
+    return root
+
+
+def test_e03_context_delivery_requires_expected_items(tmp_path: Path) -> None:
+    root = _indexed_workspace(tmp_path)
+    store = WorkspaceStore(root)
+    store.ensure_schema()
+    store.record_usage(
+        {
+            "kind": "optimization",
+            "mechanism": "context_compilation",
+            "items": 1,
+            "sufficiency": "sufficient_for_declared_scope",
+            "relpaths": ["pkg/pricing.py"],
+        }
+    )
+    evidence = dict(ev._optimization_evidence("asep", "", root, tool_calls=0, task=_context_task()))
+    assert evidence["context_compilation"] == "verified"
+    assert evidence["context_delivery"] == "verified"
+
+
+def test_e03_nonempty_bundle_is_not_adequate_context(tmp_path: Path) -> None:
+    root = _indexed_workspace(tmp_path)
+    store = WorkspaceStore(root)
+    store.ensure_schema()
+    store.record_usage(
+        {
+            "kind": "optimization",
+            "mechanism": "context_compilation",
+            "items": 1,
+            "sufficiency": "sufficient_for_declared_scope",
+            "relpaths": ["pkg/reporting.py"],
+        }
+    )
+    evidence = dict(ev._optimization_evidence("asep", "", root, tool_calls=0, task=_context_task()))
+    assert evidence["context_compilation"] == "failure"
+    assert evidence["context_delivery"] == "failure"
+
+
+def test_e03_recovery_is_verified_by_exact_recovery_not_snapshot_existence(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "ws"
+    root.mkdir()
+    store = WorkspaceStore(root)
+    store.ensure_schema()
+    original = b"original tool output\n"
+    digest = store.put_blob(
+        original,
+        ref_id="tool-output",
+        relpath="<tool-output>",
+        expires_at=ev.time.time() + 3600,
+    )
+    event = {
+        "kind": "optimization",
+        "mechanism": "tool_output_reduction",
+        "action": "transform",
+        "format": "pytest",
+        "diagnostics": [],
+        "recover_ref": f"blob:{digest}",
+        "original_sha256": hashlib.sha256(original).hexdigest(),
+    }
+    store.record_usage(event)
+    evidence = dict(ev._optimization_evidence("asep", "", root, tool_calls=1))
+    assert evidence["tool_output_reduction"] == "verified"
+    assert evidence["original_retained"] == "verified"
+    assert evidence["recovery"] == "verified"
+
+    # The blob still exists, but it is not the claimed original: existence is
+    # not retention or recovery evidence.
+    store.record_usage({**event, "original_sha256": "0" * 64})
+    evidence = dict(ev._optimization_evidence("asep", "", root, tool_calls=1))
+    assert evidence["original_retained"] == "failure"
+    assert evidence["recovery"] == "failure"
+
+
+def test_e03_recovery_is_actually_invoked(tmp_path: Path, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    root = tmp_path / "ws"
+    root.mkdir()
+    store = WorkspaceStore(root)
+    store.ensure_schema()
+    digest = store.put_blob(b"x", ref_id="tool-output", relpath="<tool-output>", expires_at=10**12)
+    store.record_usage(
+        {
+            "kind": "optimization",
+            "mechanism": "tool_output_reduction",
+            "action": "transform",
+            "format": "pytest",
+            "diagnostics": [],
+            "recover_ref": f"blob:{digest}",
+            "original_sha256": hashlib.sha256(b"x").hexdigest(),
+        }
+    )
+    calls: list[str] = []
+
+    def fake_recover(workspace: Path, ref: str) -> bytes | None:
+        calls.append(ref)
+        return b"x"
+
+    monkeypatch.setattr(ev, "_recover_exact", fake_recover)
+    ev._optimization_evidence("asep", "", root, tool_calls=1)
+    assert calls == [f"blob:{digest}"]
+
+
+def test_e03_instrumentation_overhead_is_accounted_separately() -> None:
+    task = ev.TASKS[0]
+    event = ev.UsageEvent(
+        provider="opencode", request_id="r", attempt_id="a", input_tokens=10, output_tokens=2
+    )
+    result = ev._record_from_events(
+        task,
+        "native",
+        0,
+        events=[event],
+        tool_calls=1,
+        correct=True,
+        wall_s=1.0,
+        error="",
+        env_fingerprint="fp",
+        fixture_hash="fx",
+        order_index=0,
+        token_semantics_verified=True,
+        instrumentation_s=0.25,
+    )
+    assert result.wall_s == 1.0  # instrumentation never inflates arm time
+    assert result.instrumentation_s == 0.25
+    report = ev.build_report([result], model="m", mode="live", harness_version="v2.4.5")
+    assert report["instrumentation"]["total_s"] == pytest.approx(0.25)
+
+
+# -- E04: trustworthy measurement and execution -------------------------------
+
+
+def _measured_event(
+    *, input_tokens: int = 100, output_tokens: int = 10, cached: int = 30, reasoning: int = 2
+) -> ev.UsageEvent:
+    return ev.UsageEvent(
+        provider="opencode",
+        request_id="r",
+        attempt_id="a",
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        cached_input_tokens=cached,
+        reasoning_tokens=reasoning,
+    )
+
+
+def test_e04_token_semantics_require_versioned_documentation() -> None:
+    documented = str(ev.TOKEN_SEMANTICS_DOC["version"])
+    events = [_measured_event()]
+    assert ev.validate_token_semantics(events, "").verified is False
+    assert ev.validate_token_semantics(events, "v9.9.9").verified is False
+    assert ev.validate_token_semantics(events, documented).verified is True
+    # A version string plus numeric consistency is not enough: each claimed
+    # subset relationship must have been exercised.
+    cache_only = [_measured_event(reasoning=0)]
+    evidence = ev.validate_token_semantics(cache_only, documented)
+    assert evidence.verified is False
+    assert any("reasoning" in reason for reason in evidence.reasons)
+
+
+def test_e04_usage_states_are_preserved_distinctly() -> None:
+    task = ev.TASKS[0]
+
+    def build(events, **kwargs):  # type: ignore[no-untyped-def]
+        return ev._record_from_events(
+            task,
+            "native",
+            0,
+            events=events,
+            tool_calls=1,
+            correct=False,
+            wall_s=1.0,
+            error="",
+            env_fingerprint="fp",
+            fixture_hash="fx",
+            order_index=0,
+            **kwargs,
+        )
+
+    missing = build([])
+    assert missing.usage_state == "missing"
+    assert missing.total_tokens is None
+
+    unavailable = ev.UsageEvent(
+        provider="opencode", request_id="r2", attempt_id="a", provenance="unavailable"
+    )
+    partial = build([_measured_event(), unavailable])
+    assert partial.usage_state == "partial"
+    assert partial.total_tokens == 110
+
+    estimated = build(
+        [
+            ev.UsageEvent(
+                provider="opencode",
+                request_id="r3",
+                attempt_id="a",
+                total_tokens=7,
+                provenance="estimated",
+            )
+        ]
+    )
+    assert estimated.usage_state == "estimated"
+    assert estimated.usage_complete is False
+
+    measured = build([_measured_event()], token_semantics_verified=True)
+    assert measured.usage_state == "measured"
+    assert measured.usage_complete is True
+
+    unverified = build([_measured_event()], token_semantics_verified=None)
+    assert unverified.usage_state == "measured"
+    assert unverified.usage_complete is False
+
+
+def test_e04_valid_stream_alone_does_not_complete_usage() -> None:
+    line = json.dumps(
+        {
+            "type": "step_finish",
+            "sessionID": "ses_x",
+            "part": {"tokens": {"input": 10, "output": 2}},
+        }
+    )
+    parsed = ev.parse_opencode_stream(line + "\n", "run-1")
+    assert parsed.complete is True
+    task = ev.TASKS[0]
+    result = ev._record_from_events(
+        task,
+        "native",
+        0,
+        events=parsed.events,
+        tool_calls=0,
+        correct=False,
+        wall_s=1.0,
+        error="",
+        env_fingerprint="fp",
+        fixture_hash="fx",
+        order_index=0,
+        stream_complete=parsed.complete,
+        token_semantics_verified=None,
+    )
+    assert result.usage_state == "measured"
+    assert result.usage_complete is False
+
+
+def test_e04_configuration_equivalence_needs_observed_evidence() -> None:
+    task_id = ev.TASKS[0].task_id
+    labelled_only = [
+        record(task_id, "native", arm_config_verified=None),
+        record(task_id, "asep", arm_config_verified=None),
+    ]
+    report = ev.build_report(labelled_only, model="m", mode="live", harness_version="v")
+    assert report["overall"]["predicates"]["configuration_equivalent"] == "unknown"
+
+    observed = [record(task_id, "native"), record(task_id, "asep")]
+    report = ev.build_report(observed, model="m", mode="live", harness_version="v")
+    assert report["overall"]["predicates"]["configuration_equivalent"] == "ok"
+
+    mismatched = [
+        record(task_id, "native", arm_config_verified=False),
+        record(task_id, "asep"),
+    ]
+    report = ev.build_report(mismatched, model="m", mode="live", harness_version="v")
+    assert report["overall"]["predicates"]["configuration_equivalent"] == "violated"
+    assert "configuration_mismatch" in report["ac14_blockers"]
+
+
+def test_e04_isolation_stays_unknown_with_exact_blocker() -> None:
+    report = ev.build_report([], model="m", mode="live", harness_version="v")
+    details = {entry["predicate"]: entry for entry in report["blocker_details"]}
+    assert details["security"]["state"] == "unknown"
+    assert "sandbox" in details["security"]["reason"].lower()
+    assert report["runtime"]["isolation"]["used"] is False
+    assert report["ac14"] == "EXPERIMENTAL"

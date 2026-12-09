@@ -6,6 +6,7 @@ surface shares the same authorization, freshness, and recovery policy.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import time
@@ -853,6 +854,10 @@ class AsepService:
                         "mechanism": "context_compilation",
                         "items": len(final_bundle.items),
                         "sufficiency": final_bundle.sufficiency.value,
+                        # What was actually delivered, so the evaluator can
+                        # check it against independent expectations instead of
+                        # trusting a nonempty bundle (E03).
+                        "relpaths": [item.relpath for item in final_bundle.items],
                     }
                 )
         return final_bundle
@@ -1635,16 +1640,21 @@ class AsepService:
         def respond(reply: dict[str, Any]) -> dict[str, Any]:
             if self.record_decisions:
                 with suppress(Exception):
-                    self.store.record_usage(
-                        {
-                            "kind": "optimization",
-                            "mechanism": "tool_output_reduction",
-                            "action": reply["action"],
-                            "format": reply["format"],
-                            "diagnostics": list(reply["diagnostics"]),
-                            "recover_ref": reply["recover_ref"],
-                        }
-                    )
+                    payload: dict[str, Any] = {
+                        "kind": "optimization",
+                        "mechanism": "tool_output_reduction",
+                        "action": reply["action"],
+                        "format": reply["format"],
+                        "diagnostics": list(reply["diagnostics"]),
+                        "recover_ref": reply["recover_ref"],
+                    }
+                    if reply["action"] == "transform" and reply["recover_ref"]:
+                        original = evidence.output.encode("utf-8")
+                        # Ties the retained snapshot to the original bytes:
+                        # existence alone is not retention evidence (E03).
+                        payload["original_sha256"] = hashlib.sha256(original).hexdigest()
+                        payload["original_bytes"] = len(original)
+                    self.store.record_usage(payload)
             return reply
 
         if not snapshot:
