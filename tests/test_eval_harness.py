@@ -79,7 +79,7 @@ def test_parse_pilot_shape_events() -> None:
 def test_report_missing_usage_is_not_zero_saving() -> None:
     records = [
         eval_paired.RunRecord(
-            task_id="explore-grep",
+            task_id="repair-bug",
             arm="native",
             trial=0,
             correct=True,
@@ -90,7 +90,7 @@ def test_report_missing_usage_is_not_zero_saving() -> None:
             wall_s=0.1,
         ),
         eval_paired.RunRecord(
-            task_id="explore-grep",
+            task_id="repair-bug",
             arm="asep",
             trial=0,
             correct=True,

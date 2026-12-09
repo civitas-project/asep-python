@@ -152,3 +152,49 @@ with the stronger evidence above; AC-11 remains PASS(fixture)/BLOCKED
 (live per-harness probes unchanged except A08 downgrades recorded in
 CAPABILITY_MATRIX.md); AC-14 remains EXPERIMENTAL (no authorized
 multi-trial live evaluation; optimizations stay off by default).
+
+## Final correctness closure (2026-12-09, directive baseline 2e51f84)
+
+Full audit trail: `docs/redesign/STABILIZATION_LEDGER.md` (C01–C06
+addendum).
+
+- **C01** workflow-level `UV_PYTHON: ${{ matrix.python-version }}` moved to
+  `jobs.verify.env`; `actionlint` clean. Remote CI is **not** claimed until
+  both matrix jobs actually pass on GitHub.
+- **C02** direct anchor dependencies are now mandatory evidence; mandatory
+  status survives candidate dedup and per-span merging; a dropped mandatory
+  item prevents SUFFICIENT; `budget-unsatisfiable` survives diagnostic
+  truncation. Deeper dependencies stay optional.
+- **C03** FTS coverage is tracked per `(ref_id, version_digest,
+  generation)` in `fts_coverage`; backfill publishes only digest-verified
+  bodies under the expected generation with an in-transaction identity
+  recheck; search falls back to the authorized exhaustive scan whenever
+  coverage cannot be proven.
+- **C04** existing blobs are integrity-verified and repaired explicitly;
+  purge commits retention before unlinking, and unlinks under a write-lock
+  recheck so a concurrent retain cannot dangle.
+- **C05** oracle-owned fixtures live outside the writable task scope;
+  unexpected modifications are an integrity failure; the oracle runs only
+  authoritative tests against model-owned mutable files. A subprocess in a
+  temp dir is **not** treated as a sandbox: the security predicate stays
+  UNKNOWN.
+- **C06** schedule validation against the planned pairs, strict usage
+  parsing, interrupted streams marked incomplete, per-workload
+  correctness separated from aggregate, paired-bootstrap uncertainty
+  required, ASEP-arm transformation evidence required, isolation never
+  defaulted, raw records persisted in the JSON report.
+
+Final gates: locked sync 0; ruff check/format 0 (65 files); mypy strict 0
+(16 files); `actionlint` 0; **350 passed**, branch coverage 79%;
+`pip-audit` 0; `uv build` 0; wheel-from-sdist 0; Python 3.14.10 wheel venv
+full suite + CLI smoke pass; Bun 1.4.5 bridge fixtures 6/6; paired-eval
+dry run 0 with AC-14 EXPERIMENTAL. Same-host pyperf A/B (loaded host):
+warm index 71.1 vs 76.7 ms, anchor 116.7 vs 112.2 ms, lexical 136.0 vs
+133.5 ms baseline — within noise, no material regression. Targeted
+mutation on `core/context.py`:
+133/224 killed (`admit_items` fully killed; survivors are
+rendering/tie-break mutants, many equivalent).
+
+Qualifications: deterministic correctness **QUALIFIED**; live harness
+compatibility **PARTIAL**; empirical token efficiency **NOT QUALIFIED**
+(AC-14 EXPERIMENTAL). No commit/push.

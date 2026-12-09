@@ -65,3 +65,12 @@ Explicit MCP/CLI tools are the supported filtering path for Codex.
 | Hooks docs checked 2026-12-08 | `SessionStart` → `injectSteps` (systemMessage) | **unsupported (A08)**: only documented surface is a system channel; automatic injection disabled | `tests/test_stabilization.py::test_a08_antigravity_no_system_channel_injection` |
 
 Config location (workspace): `.agents/hooks.json`.
+
+## Evaluation evidence (AC-14)
+
+| Evidence | State | Notes |
+|---|---|---|
+| Oracle independence from the model's writable scope | fixture-verified | `tests/test_residual_c05_c06.py`: authoritative fixture snapshot outside the task dir; unexpected fixture modification is an integrity failure |
+| Execution isolation | **UNKNOWN** | A subprocess, temp dir and timeout bound resources but share the user account, filesystem and network; this is not a security sandbox and the security predicate is never inferred from it |
+| Provider token semantics | recorded per report | `token_semantics` in the JSON report names the harness version and the validated subset relationships |
+| Empirical token savings | **EXPERIMENTAL** | No authorized live multi-trial evaluation with demonstrated isolation; AC-14 cannot qualify |

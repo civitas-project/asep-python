@@ -59,6 +59,9 @@ class Candidate:
     match_kind: str  # anchor | symbol | dependency | lexical
     lexical_count: int = 0
     symbol_id: str | None = None
+    # Established required evidence (e.g. a direct dependency of an anchor):
+    # admission may not silently drop it.
+    mandatory: bool = False
 
 
 _MATCH_WEIGHTS = {"anchor": 100, "symbol": 80, "dependency": 40, "lexical": 10}

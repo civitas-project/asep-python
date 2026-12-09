@@ -284,7 +284,7 @@ class AsepService:
                     stat_ino=found.stat_key[0] if found.stat_key else None,
                     stat_mtime_ns=found.stat_key[2] if found.stat_key else None,
                     stat_ctime_ns=found.stat_key[3] if found.stat_key else None,
-                    body=found.data.decode("utf-8") if found.encoding == "utf-8" else "",
+                    body=found.data.decode("utf-8", errors="replace"),
                 )
             )
             if self.snapshot_blobs:
@@ -394,42 +394,37 @@ class AsepService:
                     stat_ino=key2[0],
                     stat_mtime_ns=key2[2],
                     stat_ctime_ns=key2[3],
-                    body=data.decode("utf-8") if encoding == "utf-8" else "",
+                    body=data.decode("utf-8", errors="replace"),
                 )
             )
             new_bodies[source.relpath] = data
         return result, new_bodies
 
     def _fts_backfill_missing(self) -> None:
-        """Populate FTS rows for indexed sources that lack one (B04).
+        """Populate FTS rows whose identity/version coverage is missing (B04/C03).
 
         Covers databases created before FTS existed and transitions into
-        FTS-capable environments; bodies come from contained reads only.
-        A one-time cost — steady-state indexes have no missing refs.
+        FTS-capable environments; bodies come from contained reads only and
+        are accepted only when their digest matches the snapshot version.
+        Publication is bound to the generation the sources were read at, so
+        stale work cannot overwrite a newer index entry.
         """
         if not self.store.fts_available:
             return
         gen = self.store.generation()
-        if self.store.fts_complete_generation == gen:
-            return  # coverage verified at this generation (fast path)
-        _gen, sources, _syms, _rels = self.store.load_snapshot()
-        missing = self.store.fts_missing_refs([s.ref_id for s in sources])
-        if not missing:
-            self.store.fts_complete_generation = gen
+        uncovered = self.store.fts_uncovered_sources()
+        if not uncovered:
             return
-        by_ref = {s.ref_id: s for s in sources}
-        rows: list[tuple[str, str, str]] = []
-        for ref_id in missing:
-            source = by_ref[ref_id]
+        rows: list[tuple[str, str, str, str]] = []
+        for ref_id, relpath, version_digest in uncovered:
             try:
-                data, _key = read_contained_bytes(self.root, source.relpath)
+                data, _key = read_contained_bytes(self.root, relpath)
             except (OSError, ValueError):
                 continue
-            body = data.decode("utf-8") if source.encoding == "utf-8" and _is_utf8(data) else ""
-            rows.append((ref_id, source.relpath, body))
-        if rows:
-            self.store.fts_backfill(rows)
-        self.store.fts_complete_generation = gen
+            if content_digest(data) != version_digest:
+                continue  # changed since the snapshot: never index stale bytes
+            rows.append((ref_id, relpath, version_digest, data.decode("utf-8", errors="replace")))
+        self.store.fts_backfill(rows, expected_generation=gen)
 
     @staticmethod
     def _encode_body(raw: bytes, encoding: str) -> tuple[str, str]:
@@ -467,7 +462,11 @@ class AsepService:
 
         def add_candidate(c: Candidate, symbol: SymbolRecord | None) -> None:
             key = symbol.symbol_id if symbol else f"file:{c.ref_id}"
-            if key not in candidates:
+            existing = candidates.get(key)
+            if existing is None:
+                candidates[key] = c
+            elif c.mandatory and not existing.mandatory:
+                # Deduplication must not erase established mandatory status.
                 candidates[key] = c
 
         for anchor in anchors:
@@ -530,6 +529,7 @@ class AsepService:
         tokens = re.findall(r"[^\W_]+", query.lower())
         lexical_counts: dict[str, int] = {}
         query_symbol_ids: list[str] = []
+        lexical_unavailable: list[str] = []
         if query:
             for symbol in symbols:
                 if self._symbol_matches(symbol, query, tokens):
@@ -560,6 +560,11 @@ class AsepService:
             for source in scan_sources:
                 data = bytes_for(source)
                 if data is None:
+                    # Authorized bytes could not be established: serve no
+                    # stale FTS/index content, and say what is missing.
+                    entry = f"unavailable:{source.relpath}"
+                    if entry not in lexical_unavailable:
+                        lexical_unavailable.append(entry)
                     continue
                 text = data.decode("utf-8", errors="replace").lower()
                 count = text.count(query.lower()) if query else 0
@@ -582,6 +587,19 @@ class AsepService:
         # anchors/symbols first, then structural expansion; B08). The graph
         # itself stays evidence-based, so seeding never invents edges.
         graph = self._symbol_graph(symbols, relations, source_by_ref)
+        # Required evidence: direct dependencies of explicit anchors. Deeper
+        # expansion stays relevant-but-optional, and query seeds never confer
+        # mandatory status (C02).
+        required_dependency_ids: set[str] = set()
+        if expand_hops >= 1:
+            for anchor_id in anchor_symbol_ids:
+                required_dependency_ids.update(graph.get(anchor_id, ()))
+        # A required dependency may already be present as a query/anchor seed
+        # (seeds are not re-added by expansion): upgrade it in place so
+        # deduplication never leaves required evidence optional (C02).
+        for key, candidate in list(candidates.items()):
+            if candidate.symbol_id in required_dependency_ids and not candidate.mandatory:
+                candidates[key] = replace(candidate, mandatory=True)
         expansion_seeds = tuple(dict.fromkeys([*anchor_symbol_ids, *query_symbol_ids]))
         expansion = (
             expand_dependencies(
@@ -607,6 +625,7 @@ class AsepService:
                     dep_symbol.qualified_name,
                     "dependency",
                     symbol_id=dep_symbol.symbol_id,
+                    mandatory=symbol_id in required_dependency_ids,
                 ),
                 dep_symbol,
             )
@@ -633,7 +652,7 @@ class AsepService:
             items, mandatory_flags, source_by_ref, bytes_for
         )
 
-        unknown_all = list(unknown)
+        unknown_all = [*unknown, *lexical_unavailable]
         if not index_report.complete:
             # Discovery completeness is preserved, never discarded (B02).
             unknown_all.append("incomplete-discovery:withheld-removals")
@@ -831,8 +850,13 @@ class AsepService:
         cap = 100
         if len(ordered) <= cap:
             return tuple(ordered)
-        kept = ordered[: cap - 1]
-        kept.append(f"unknown-truncated:+{len(ordered) - (cap - 1)} more")
+        # `budget-unsatisfiable` explains a BLOCKED/oversized response:
+        # diagnostic truncation must never erase it (C02).
+        priority = [u for u in ordered if u.startswith("budget-unsatisfiable")]
+        rest = [u for u in ordered if not u.startswith("budget-unsatisfiable")]
+        room = cap - 1  # one slot for the truncation marker
+        kept = priority[:room] + rest[: max(0, room - len(priority[:room]))]
+        kept.append(f"unknown-truncated:+{len(ordered) - len(kept)} more")
         return tuple(kept)
 
     @staticmethod
@@ -914,14 +938,24 @@ class AsepService:
         mandatory: list[bool] = []
         unknown: list[str] = []
         material_missed = False
-        seen_ref_fidelity: set[tuple[str, str]] = set()
+        # Key -> position in `items`, so a later mandatory candidate that
+        # deduplicates onto an earlier optional item upgrades its flag
+        # instead of losing it (C02).
+        seen_key_index: dict[tuple[str, str], int] = {}
         symbols = list(symbol_by_id.values())
+
+        def duplicate(key: tuple[str, str], is_mandatory: bool) -> bool:
+            idx = seen_key_index.get(key)
+            if idx is None:
+                return False
+            if is_mandatory:
+                mandatory[idx] = True
+            return True
 
         def whole_file(source: SourceRow, data: bytes, is_mandatory: bool) -> None:
             key = (source.ref_id, "whole")
-            if key in seen_ref_fidelity:
+            if duplicate(key, is_mandatory):
                 return
-            seen_ref_fidelity.add(key)
             body, body_encoding = self._encode_body(data, source.encoding)
             items.append(
                 BundleItem(
@@ -934,10 +968,11 @@ class AsepService:
                 )
             )
             mandatory.append(is_mandatory)
+            seen_key_index[key] = len(items) - 1
 
         for candidate in ranked:
             source = source_by_ref[candidate.ref_id]
-            is_mandatory = candidate.match_kind == "anchor"
+            is_mandatory = candidate.match_kind == "anchor" or candidate.mandatory
             if self.policy.decide_relpath(source.relpath) is not Decision.ALLOW:
                 unknown.append(f"denied:{source.relpath}")
                 # Denied/unavailable evidence for any ranked candidate means
@@ -959,8 +994,7 @@ class AsepService:
                 continue
             if use_fidelity is Fidelity.L0:
                 key = (source.ref_id, "L0")
-                if key not in seen_ref_fidelity:
-                    seen_ref_fidelity.add(key)
+                if not duplicate(key, is_mandatory):
                     items.append(
                         BundleItem(
                             ref_id=source.ref_id,
@@ -971,12 +1005,12 @@ class AsepService:
                         )
                     )
                     mandatory.append(is_mandatory)
+                    seen_key_index[key] = len(items) - 1
                 continue
             if use_fidelity is Fidelity.L1:
                 key = (candidate.symbol_id or source.ref_id, "L1")
-                if key in seen_ref_fidelity:
+                if duplicate(key, is_mandatory):
                     continue
-                seen_ref_fidelity.add(key)
                 body_encoding = source.encoding
                 if symbol is not None and symbol.signature_span is not None:
                     sig = symbol.signature_span
@@ -1002,12 +1036,12 @@ class AsepService:
                     )
                 )
                 mandatory.append(is_mandatory)
+                seen_key_index[key] = len(items) - 1
                 continue
             if use_fidelity is Fidelity.L2:
                 key = (source.ref_id, "L2")
-                if key in seen_ref_fidelity:
+                if duplicate(key, is_mandatory):
                     continue
-                seen_ref_fidelity.add(key)
                 outline = [
                     f"{s.kind} {s.qualified_name} lines {s.span.line_start}-{s.span.line_end}"
                     for s in symbols
@@ -1025,13 +1059,13 @@ class AsepService:
                     )
                 )
                 mandatory.append(is_mandatory)
+                seen_key_index[key] = len(items) - 1
                 continue
             # L3: exact excerpts
             if symbol is not None:
                 key = (symbol.symbol_id, "L3")
-                if key in seen_ref_fidelity:
+                if duplicate(key, is_mandatory):
                     continue
-                seen_ref_fidelity.add(key)
                 span = symbol.span
                 body, body_encoding = self._encode_body(
                     data[span.start : span.end], source.encoding
@@ -1048,6 +1082,7 @@ class AsepService:
                     )
                 )
                 mandatory.append(is_mandatory)
+                seen_key_index[key] = len(items) - 1
                 continue
             # lexical file candidate: exact matching lines, merged
             spans = self._lexical_line_spans(source, data, query, tokens)
@@ -1060,9 +1095,8 @@ class AsepService:
                 continue
             for span in merge_spans(spans):
                 key = (f"{source.ref_id}:{span.start}-{span.end}", "L3")
-                if key in seen_ref_fidelity:
+                if duplicate(key, is_mandatory):
                     continue
-                seen_ref_fidelity.add(key)
                 body, body_encoding = self._encode_body(
                     data[span.start : span.end], source.encoding
                 )
@@ -1078,6 +1112,7 @@ class AsepService:
                     )
                 )
                 mandatory.append(is_mandatory)
+                seen_key_index[key] = len(items) - 1
         return items, mandatory, unknown, material_missed
 
     def _merge_l3_items(
@@ -1101,13 +1136,35 @@ class AsepService:
             source = source_by_ref[ref_id]
             data = bytes_for(source)
             first_pos = min(pos for pos, _ in group)
-            group_mandatory = any(mandatory[pos] for pos, _ in group)
             if data is None:
                 for pos, item in group:
                     entries.append((pos, seq, item, mandatory[pos]))
                     seq += 1
                 continue
-            for span in merge_spans([it.span for _, it in group if it.span is not None]):
+            # Merge per ref while keeping mandatory status per merged span:
+            # an excerpt is mandatory only if one of the spans it covers was.
+            merged: list[tuple[SourceSpan, bool]] = []
+            ordered = sorted(
+                ((pos, item.span) for pos, item in group if item.span is not None),
+                key=lambda e: (e[1].start, e[1].end, e[0]),
+            )
+            for pos, span in ordered:
+                if merged and span.start <= merged[-1][0].end:
+                    prev_span, prev_mandatory = merged[-1]
+                    merged[-1] = (
+                        SourceSpan(
+                            ref_id=prev_span.ref_id,
+                            version_digest=prev_span.version_digest,
+                            start=prev_span.start,
+                            end=max(prev_span.end, span.end),
+                            line_start=min(prev_span.line_start, span.line_start),
+                            line_end=max(prev_span.line_end, span.line_end),
+                        ),
+                        prev_mandatory or mandatory[pos],
+                    )
+                else:
+                    merged.append((span, mandatory[pos]))
+            for span, is_mandatory in merged:
                 body, body_encoding = self._encode_body(
                     data[span.start : span.end], source.encoding
                 )
@@ -1124,7 +1181,7 @@ class AsepService:
                             span=span,
                             encoding=body_encoding,
                         ),
-                        group_mandatory,
+                        is_mandatory,
                     )
                 )
                 seq += 1

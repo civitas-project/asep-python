@@ -126,6 +126,11 @@ CREATE TABLE IF NOT EXISTS capabilities (
     evidence TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (harness, version, operation)
 );
+CREATE TABLE IF NOT EXISTS fts_coverage (
+    ref_id TEXT PRIMARY KEY,
+    version_digest TEXT NOT NULL,
+    generation INTEGER NOT NULL
+);
 """
 
 
@@ -181,10 +186,6 @@ class WorkspaceStore:
         self.db_path = db_path.resolve() if db_path is not None else self.state_dir / "asep.db"
         self.blobs_dir = self.db_path.parent / "blobs"
         self._fts_ok: bool | None = None
-        # Generation at which FTS coverage was last verified complete;
-        # publish_index maintains FTS transactionally, so re-verifying an
-        # unchanged generation is redundant (B04 backfill fast path).
-        self.fts_complete_generation: int | None = None
 
     # -- contained state-directory access (B06) ---------------------------
     _DIR_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_DIRECTORY", 0)
@@ -484,6 +485,7 @@ class WorkspaceStore:
                     )
                     if self._fts_ok:
                         conn.execute("DELETE FROM file_fts WHERE ref_id=?", (ref_id,))
+                        conn.execute("DELETE FROM fts_coverage WHERE ref_id=?", (ref_id,))
                 for relpath in removed_relpaths:
                     conn.execute("DELETE FROM sources WHERE relpath=?", (relpath,))
                 for source in changed:
@@ -513,6 +515,13 @@ class WorkspaceStore:
                         conn.execute(
                             "INSERT INTO file_fts(relpath, ref_id, body) VALUES(?,?,?)",
                             (source.relpath, source.ref_id, source.body.lower()),
+                        )
+                        conn.execute(
+                            "INSERT INTO fts_coverage(ref_id, version_digest, generation)"
+                            " VALUES(?,?,?) ON CONFLICT(ref_id) DO UPDATE SET"
+                            " version_digest=excluded.version_digest,"
+                            " generation=excluded.generation",
+                            (source.ref_id, source.version_digest, new_generation),
                         )
                     for symbol in source.symbols:
                         span = symbol.span
@@ -647,33 +656,84 @@ class WorkspaceStore:
         return generation, sources, symbols, relations
 
     # -- FTS lexical retrieval ----------------------------------------------
-    def fts_missing_refs(self, ref_ids: list[str]) -> list[str]:
-        """Source refs with no FTS row (backfill candidates; B04)."""
-        if not self.fts_available or not ref_ids:
+    def fts_uncovered_sources(self) -> list[tuple[str, str, str]]:
+        """(ref_id, relpath, version_digest) whose FTS entry is absent or stale."""
+        if not self.fts_available:
             return []
         with self._connect() as conn:
-            present = {
-                str(r[0]) for r in conn.execute("SELECT DISTINCT ref_id FROM file_fts").fetchall()
+            sources = conn.execute(
+                "SELECT ref_id, relpath, version_digest, generation FROM sources ORDER BY relpath"
+            ).fetchall()
+            coverage = {
+                str(r["ref_id"]): (str(r["version_digest"]), int(r["generation"]))
+                for r in conn.execute("SELECT ref_id, version_digest, generation FROM fts_coverage")
             }
-        return [r for r in ref_ids if r not in present]
+            present = {str(r[0]) for r in conn.execute("SELECT DISTINCT ref_id FROM file_fts")}
+        return [
+            (str(r["ref_id"]), str(r["relpath"]), str(r["version_digest"]))
+            for r in sources
+            if coverage.get(str(r["ref_id"])) != (str(r["version_digest"]), int(r["generation"]))
+            or str(r["ref_id"]) not in present
+        ]
 
-    def fts_backfill(self, rows: list[tuple[str, str, str]]) -> None:
-        """Insert (ref_id, relpath, body) rows for sources missing from FTS."""
-        if not rows or not self.fts_available:
-            return
+    def fts_backfill(
+        self, rows: list[tuple[str, str, str, str]], *, expected_generation: int
+    ) -> bool:
+        """Publish verified backfill rows only for the expected generation.
+
+        Each row is (ref_id, relpath, version_digest, body). A row is written
+        only if the source still has that identity and version inside the
+        transaction, so stale backfill work can never overwrite a newer index
+        entry. Returns whether FTS coverage is complete afterwards.
+        """
+        if not self.fts_available:
+            return False
         with self._connect() as conn:
             try:
                 conn.execute("BEGIN IMMEDIATE")
-                for ref_id, relpath, body in rows:
+                current = int(self._meta_get(conn, "generation", "0"))
+                if current != expected_generation:
+                    conn.rollback()
+                    return False
+                for ref_id, relpath, version_digest, body in rows:
+                    row = conn.execute(
+                        "SELECT version_digest, generation FROM sources WHERE ref_id=?",
+                        (ref_id,),
+                    ).fetchone()
+                    if row is None or str(row["version_digest"]) != version_digest:
+                        continue  # source changed since it was read
                     conn.execute("DELETE FROM file_fts WHERE ref_id=?", (ref_id,))
                     conn.execute(
                         "INSERT INTO file_fts(relpath, ref_id, body) VALUES(?,?,?)",
                         (relpath, ref_id, body.lower()),
                     )
+                    conn.execute(
+                        "INSERT INTO fts_coverage(ref_id, version_digest, generation)"
+                        " VALUES(?,?,?) ON CONFLICT(ref_id) DO UPDATE SET"
+                        " version_digest=excluded.version_digest,"
+                        " generation=excluded.generation",
+                        (ref_id, version_digest, int(row["generation"])),
+                    )
+                complete = self._fts_coverage_complete(conn)
                 conn.commit()
+                return complete
             except BaseException:
                 conn.rollback()
                 raise
+
+    @staticmethod
+    def _fts_coverage_complete(conn: sqlite3.Connection) -> bool:
+        sources = conn.execute("SELECT ref_id, version_digest, generation FROM sources").fetchall()
+        coverage = {
+            str(r["ref_id"]): (str(r["version_digest"]), int(r["generation"]))
+            for r in conn.execute("SELECT ref_id, version_digest, generation FROM fts_coverage")
+        }
+        present = {str(r[0]) for r in conn.execute("SELECT DISTINCT ref_id FROM file_fts")}
+        return all(
+            coverage.get(str(r["ref_id"])) == (str(r["version_digest"]), int(r["generation"]))
+            and str(r["ref_id"]) in present
+            for r in sources
+        )
 
     def fts_search_refs(self, terms: list[str]) -> list[str] | None:
         """Ref ids whose trigram FTS body contains any term as a substring.
@@ -681,9 +741,9 @@ class WorkspaceStore:
         Returns None — signalling a full-scan fallback — when FTS5/trigram
         is unavailable, when any term is shorter than one trigram (fewer
         than 3 characters cannot be proven by trigram search), or when FTS
-        coverage is incomplete (a source has no FTS row, e.g. an older
-        database or an environment transition). Results are never silently
-        truncated: every matching ref is returned (B04).
+        coverage does not match the current source identities and versions
+        (C03). Results are never silently truncated: every matching ref is
+        returned (B04).
         """
         if not self.fts_available:
             return None
@@ -695,10 +755,8 @@ class WorkspaceStore:
         query = " OR ".join(parts)
         try:
             with self._connect() as conn:
-                total = conn.execute("SELECT COUNT(*) FROM sources").fetchone()[0]
-                covered = conn.execute("SELECT COUNT(DISTINCT ref_id) FROM file_fts").fetchone()[0]
-                if int(covered) < int(total):
-                    return None  # incomplete coverage: scan fallback
+                if not self._fts_coverage_complete(conn):
+                    return None  # stale/incomplete coverage: scan fallback
                 rows = conn.execute(
                     "SELECT ref_id FROM file_fts WHERE file_fts MATCH ? ORDER BY bm25(file_fts)",
                     (query,),
@@ -766,11 +824,14 @@ class WorkspaceStore:
             return None
         return str(row["ref_id"]), str(row["relpath"]), float(row["expires_at"])
 
-    def put_blob(self, data: bytes, *, ref_id: str, relpath: str, expires_at: float) -> str:
-        digest = hashlib.sha256(data).hexdigest()
-        self.ensure_schema()
-        # B06: temp write + atomic replace are dirfd-relative inside the
-        # verified blob subdir; no path component is re-resolved.
+    def _ensure_blob_bytes(self, digest: str, data: bytes) -> None:
+        """Make the blob file exist with exactly `data`, verifying reuse.
+
+        A pre-existing content-addressed file is reused only after its digest
+        is verified; corruption is repaired explicitly from the caller's
+        bytes instead of being trusted (C04). The containing directory is
+        fsynced so the file entry is durable before any association commits.
+        """
         try:
             sub_fd = self._open_blob_subdir(digest, create=True)
         except OSError as exc:
@@ -784,38 +845,44 @@ class WorkspaceStore:
             if st is not None:
                 if stat_module.S_ISLNK(st.st_mode) or not stat_module.S_ISREG(st.st_mode):
                     raise CorruptStoreError("symlinked blob path refused")
-                # Content-addressed dedup: identical bytes already stored.
-            else:
-                for _attempt in range(8):
-                    candidate = f".tmp-{secrets.token_hex(8)}"
-                    try:
-                        fd = os.open(
-                            candidate,
-                            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
-                            0o600,
-                            dir_fd=sub_fd,
-                        )
-                        tmp_name = candidate
-                        break
-                    except FileExistsError:
-                        continue
-                if tmp_name is None:
-                    raise CorruptStoreError("could not create blob temp file")
-                with os.fdopen(fd, "wb") as handle:
-                    handle.write(data)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                verify_fd = os.open(
-                    tmp_name,
-                    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
-                    dir_fd=sub_fd,
-                )
-                with os.fdopen(verify_fd, "rb") as handle:
-                    written = handle.read()
-                if hashlib.sha256(written).hexdigest() != digest:
-                    raise CorruptStoreError("blob digest verification failed during write")
-                os.replace(tmp_name, digest, src_dir_fd=sub_fd, dst_dir_fd=sub_fd)
-                tmp_name = None
+                fd = os.open(digest, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=sub_fd)
+                with os.fdopen(fd, "rb") as handle:
+                    existing = handle.read()
+                if hashlib.sha256(existing).hexdigest() == digest:
+                    os.fsync(sub_fd)  # entry durable before the association commits
+                    return
+                # Corrupt existing bytes: replace them with the verified data.
+            for _attempt in range(8):
+                candidate = f".tmp-{secrets.token_hex(8)}"
+                try:
+                    fd = os.open(
+                        candidate,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                        0o600,
+                        dir_fd=sub_fd,
+                    )
+                    tmp_name = candidate
+                    break
+                except FileExistsError:
+                    continue
+            if tmp_name is None:
+                raise CorruptStoreError("could not create blob temp file")
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            verify_fd = os.open(
+                tmp_name,
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+                dir_fd=sub_fd,
+            )
+            with os.fdopen(verify_fd, "rb") as handle:
+                written = handle.read()
+            if hashlib.sha256(written).hexdigest() != digest:
+                raise CorruptStoreError("blob digest verification failed during write")
+            os.replace(tmp_name, digest, src_dir_fd=sub_fd, dst_dir_fd=sub_fd)
+            tmp_name = None
+            os.fsync(sub_fd)
         except BaseException:
             if tmp_name is not None:
                 with suppress(OSError):
@@ -823,24 +890,39 @@ class WorkspaceStore:
             raise
         finally:
             os.close(sub_fd)
+
+    def put_blob(self, data: bytes, *, ref_id: str, relpath: str, expires_at: float) -> str:
+        digest = hashlib.sha256(data).hexdigest()
+        self.ensure_schema()
+        # B06: all blob I/O is dirfd-relative inside the verified subdir.
+        # C04: file publication and the association transaction are ordered
+        # under the database write lock, so purge can never unlink bytes that
+        # a concurrently committing association will reference: either purge
+        # sees the association, or this call repairs the file afterwards.
         with self._connect() as conn:
-            # The legacy per-digest row keeps the maximum expiry for
-            # reporting only; authoritative ownership is the association row
-            # below, renewed solely for THIS (digest, ref_id) (B05).
-            conn.execute(
-                "INSERT INTO blobs(digest, ref_id, relpath, size, created_at,"
-                " expires_at) VALUES(?,?,?,?,?,?)"
-                " ON CONFLICT(digest) DO UPDATE SET"
-                " expires_at=MAX(blobs.expires_at, excluded.expires_at)",
-                (digest, ref_id, relpath, len(data), time.time(), expires_at),
-            )
-            conn.execute(
-                "INSERT INTO blob_refs(digest, ref_id, relpath, expires_at) VALUES(?,?,?,?)"
-                " ON CONFLICT(digest, ref_id) DO UPDATE SET"
-                " relpath=excluded.relpath, expires_at=excluded.expires_at",
-                (digest, ref_id, relpath, expires_at),
-            )
-            conn.commit()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                self._ensure_blob_bytes(digest, data)
+                # The legacy per-digest row keeps the maximum expiry for
+                # reporting only; authoritative ownership is the association
+                # row below, renewed solely for THIS (digest, ref_id) (B05).
+                conn.execute(
+                    "INSERT INTO blobs(digest, ref_id, relpath, size, created_at,"
+                    " expires_at) VALUES(?,?,?,?,?,?)"
+                    " ON CONFLICT(digest) DO UPDATE SET"
+                    " expires_at=MAX(blobs.expires_at, excluded.expires_at)",
+                    (digest, ref_id, relpath, len(data), time.time(), expires_at),
+                )
+                conn.execute(
+                    "INSERT INTO blob_refs(digest, ref_id, relpath, expires_at) VALUES(?,?,?,?)"
+                    " ON CONFLICT(digest, ref_id) DO UPDATE SET"
+                    " relpath=excluded.relpath, expires_at=excluded.expires_at",
+                    (digest, ref_id, relpath, expires_at),
+                )
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
         return digest
 
     def get_blob(self, digest: str) -> bytes | None:
@@ -947,6 +1029,7 @@ class WorkspaceStore:
     def purge_expired(self, *, now: float, checkpoint_cutoff: float) -> dict[str, int]:
         self.ensure_schema()
         counts = {"blobs": 0, "checkpoints": 0}
+        orphan_digests: list[str] = []
         with self._connect() as conn:
             try:
                 conn.execute("BEGIN IMMEDIATE")
@@ -956,25 +1039,7 @@ class WorkspaceStore:
                 rows = conn.execute(
                     "SELECT digest FROM blobs WHERE digest NOT IN (SELECT digest FROM blob_refs)"
                 ).fetchall()
-                for row in rows:
-                    digest = str(row["digest"])
-                    try:
-                        self.blob_path(digest)  # validate format before any unlink
-                        sub_fd = self._open_blob_subdir(digest, create=False)
-                    except (OSError, ValueError):
-                        continue  # tampered row/subdir: never unlink outside blobs dir
-                    try:
-                        try:
-                            st = os.stat(digest, dir_fd=sub_fd, follow_symlinks=False)
-                        except FileNotFoundError:
-                            st = None
-                        # Unlink regular files dirfd-relatively only; a
-                        # planted symlink is left in place, never followed.
-                        if st is not None and stat_module.S_ISREG(st.st_mode):
-                            os.unlink(digest, dir_fd=sub_fd)
-                    finally:
-                        os.close(sub_fd)
-                    counts["blobs"] += 1
+                orphan_digests = [str(row["digest"]) for row in rows]
                 conn.execute("DELETE FROM blobs WHERE digest NOT IN (SELECT digest FROM blob_refs)")
                 cur = conn.execute(
                     "DELETE FROM checkpoints WHERE created_at<?", (checkpoint_cutoff,)
@@ -984,7 +1049,55 @@ class WorkspaceStore:
             except BaseException:
                 conn.rollback()
                 raise
+        # C04: bytes are unlinked only after the retention transaction is
+        # durable, and each unlink re-checks under the write lock that no
+        # association (including one committed concurrently) references the
+        # digest. A crash here merely leaves an orphan file.
+        counts["blobs"] = len(orphan_digests)
+        for digest in orphan_digests:
+            self._unlink_orphan_blob(digest)
         return counts
+
+    def _unlink_orphan_blob(self, digest: str) -> None:
+        """Unlink one unreferenced blob under the DB write lock (best effort)."""
+        try:
+            self.blob_path(digest)  # validate format before any unlink
+            sub_fd = self._open_blob_subdir(digest, create=False)
+        except (OSError, ValueError):
+            return  # tampered row/subdir: never unlink outside blobs dir
+        try:
+            with self._connect() as conn:
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    referenced = (
+                        conn.execute(
+                            "SELECT 1 FROM blob_refs WHERE digest=? LIMIT 1", (digest,)
+                        ).fetchone()
+                        or conn.execute(
+                            "SELECT 1 FROM blobs WHERE digest=? LIMIT 1", (digest,)
+                        ).fetchone()
+                    )
+                    if referenced is not None:
+                        conn.rollback()
+                        return
+                    try:
+                        st = os.stat(digest, dir_fd=sub_fd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        st = None
+                    # Unlink regular files dirfd-relatively only; a planted
+                    # symlink is left in place, never followed.
+                    if st is not None and stat_module.S_ISREG(st.st_mode):
+                        os.unlink(digest, dir_fd=sub_fd)
+                    conn.commit()
+                except BaseException:
+                    conn.rollback()
+                    raise
+        except OSError:
+            # Reclamation failure leaves an orphan file; associations are
+            # already gone and no valid reference depends on it.
+            return
+        finally:
+            os.close(sub_fd)
 
     def record_usage(self, payload: dict[str, object]) -> None:
         self.ensure_schema()

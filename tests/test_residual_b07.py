@@ -102,6 +102,8 @@ def _record(
         fixture_hash=fixture,
         usage_complete=tokens is not None,
         isolated=True,
+        oracle_intact=True,
+        optimization_exercised=True if arm == "asep" else None,
         **kw,  # type: ignore[arg-type]
     )
 
@@ -127,12 +129,22 @@ def test_b07_pilot_point_estimate_alone_cannot_qualify() -> None:
 
 
 def test_b07_complete_multitrial_evidence_can_qualify() -> None:
-    report = ev.build_report(_complete_records(3), model="m", mode="live", harness_version="v")
+    records = _complete_records(3)
+    report = ev.build_report(
+        records,
+        model="m",
+        mode="live",
+        harness_version="v",
+        planned_pairs={(r.task_id, r.trial) for r in records},
+    )
     assert report["overall"]["predicates"] == {
         "integrity": "ok",
         "correctness": "ok",
+        "per_workload_correctness": "ok",
         "security": "ok",
         "secondary": "ok",
+        "optimization_exercised": "ok",
+        "uncertainty": "ok",
     }
     assert report["ac14_blockers"] == []
     assert report["ac14"] == "DEMONSTRATED"
@@ -204,17 +216,17 @@ def test_b07_oracles_are_independent_subprocess_checks(tmp_path: Path) -> None:
     work = tmp_path / "repair"
     work.mkdir()
     repair.build(work)
-    assert repair.oracle(work, "fixed") is False  # buggy fixture fails its tests
+    assert repair.oracle(work, "fixed", None) is False  # buggy fixture fails its tests
     repair.golden(work)
-    assert repair.oracle(work, "fixed") is True
+    assert repair.oracle(work, "fixed", None) is True
 
     impl = next(t for t in ev.TASKS if t.task_id == "implement-multi")
     work2 = tmp_path / "impl"
     work2.mkdir()
     impl.build(work2)
-    assert impl.oracle(work2, "done") is False
+    assert impl.oracle(work2, "done", None) is False
     impl.golden(work2)
-    assert impl.oracle(work2, "done") is True
+    assert impl.oracle(work2, "done", None) is True
 
 
 def test_b07_all_tasks_representative() -> None:

@@ -7,13 +7,12 @@ on:
 permissions:
   contents: read
 
-env:
-  # .python-version (3.12) must not override the matrix interpreter.
-  UV_PYTHON: ${{ matrix.python-version }}
-
 jobs:
   verify:
     runs-on: ubuntu-latest
+    env:
+      # .python-version (3.12) must not override the matrix interpreter.
+      UV_PYTHON: ${{ matrix.python-version }}
     strategy:
       fail-fast: false
       matrix:

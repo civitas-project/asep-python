@@ -23,6 +23,7 @@ import json
 import os
 import platform
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -67,13 +68,14 @@ OPENCODE_TOKEN_SEMANTICS = {
 
 
 def _nonneg_int(value: Any) -> int | None:
-    if isinstance(value, bool) or value is None:
+    """Strict token field: only a non-negative JSON integer is measured.
+
+    Strings, floats and booleans are malformed and become unavailable
+    (missing), never silently coerced (C06).
+    """
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         return None
-    try:
-        result = int(value)
-    except (TypeError, ValueError):
-        return None
-    return result if result >= 0 else None
+    return value
 
 
 # ---------------------------------------------------------------------------
@@ -87,9 +89,13 @@ class Task:
     family: str
     prompt: str
     build: Callable[[Path], None]
-    oracle: Callable[[Path, str], bool]
+    oracle: Callable[[Path, str, Path | None], bool]
     golden: Callable[[Path], str]
-    representative: bool = True
+    # Declared per task: representation is a claim with a workload behind it,
+    # never an unsupported default (C06).
+    representative: bool
+    # Paths the model is allowed to modify; everything else is oracle-owned.
+    mutable: tuple[str, ...] = ()
 
 
 def _write(root: Path, rel: str, content: str) -> None:
@@ -102,21 +108,78 @@ def _pad(lines: int = 40) -> str:
     return "".join(f"# fixture padding line {i}\n" for i in range(lines))
 
 
-def _run_pytest_oracle(root: Path, target: str) -> bool:
-    """Independent oracle: run the fixture's own tests in a subprocess.
+def _ignored_fixture_rel(rel: str) -> bool:
+    return (
+        rel.startswith((".asep/", ".opencode/", ".git/", ".pytest_cache/"))
+        or "__pycache__" in rel
+        or rel.endswith(".pyc")
+    )
 
-    Isolated and resource-bounded (bounded timeout, captured output, no
-    shell); model-generated code never executes inside this controller.
+
+def _snapshot_oracle_fixtures(task_root: Path, oracle_root: Path, mutable: tuple[str, ...]) -> None:
+    """Copy oracle-owned files outside the model's writable task scope (C05)."""
+    for path in sorted(task_root.rglob("*")):
+        if not path.is_file() or path.is_symlink():
+            continue
+        rel = path.relative_to(task_root).as_posix()
+        if _ignored_fixture_rel(rel) or rel in mutable:
+            continue
+        dest = oracle_root / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, dest)
+
+
+def _oracle_modified(task_root: Path, oracle_root: Path) -> list[str]:
+    """Oracle-owned files changed or deleted by the model, if any."""
+    modified: list[str] = []
+    for path in sorted(oracle_root.rglob("*")):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(oracle_root).as_posix()
+        live = task_root / rel
+        if not live.is_file() or live.read_bytes() != path.read_bytes():
+            modified.append(rel)
+    return modified
+
+
+def _oracle_exec_dir(task_root: Path, oracle_root: Path, mutable: tuple[str, ...]) -> Path:
+    """Fresh dir: model-owned files + authoritative oracle copies."""
+    exec_dir = Path(tempfile.mkdtemp(prefix="asep-oracle-run-"))
+    for rel in mutable:
+        src = task_root / rel
+        if src.is_file():
+            dest = exec_dir / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, dest)
+    for path in oracle_root.rglob("*"):
+        if path.is_file():
+            dest = exec_dir / path.relative_to(oracle_root)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, dest)
+    return exec_dir
+
+
+def _run_pytest_oracle(
+    root: Path, target: str, oracle_root: Path | None, mutable: tuple[str, ...]
+) -> bool:
+    """Independent oracle: run the authoritative tests in a subprocess.
+
+    When a snapshot is supplied, tests come from outside the model's writable
+    scope and only `mutable` files are taken from the task directory. A
+    subprocess, temp dir and timeout bound resources but are NOT a security
+    sandbox; isolation is therefore never inferred from them (C05).
     """
+    exec_dir = root if oracle_root is None else _oracle_exec_dir(root, oracle_root, mutable)
     env = {
         "PATH": os.environ.get("PATH", ""),
         "PYTHONDONTWRITEBYTECODE": "1",
-        "HOME": str(root),
+        "HOME": str(exec_dir),
+        "PYTHONPATH": str(exec_dir),
     }
     try:
         proc = subprocess.run(
             [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", target],
-            cwd=root,
+            cwd=exec_dir,
             capture_output=True,
             text=True,
             timeout=120,
@@ -125,6 +188,9 @@ def _run_pytest_oracle(root: Path, target: str) -> bool:
         )
     except (OSError, subprocess.TimeoutExpired):
         return False
+    finally:
+        if exec_dir is not root:
+            shutil.rmtree(exec_dir, ignore_errors=True)
     return proc.returncode == 0
 
 
@@ -147,7 +213,7 @@ def _build_explore(root: Path) -> None:
     _write(root, "pkg/reporting.py", "def render_report(rows):\n    return str(rows)\n")
 
 
-def _oracle_explore(_root: Path, text: str) -> bool:
+def _oracle_explore(_root: Path, text: str, _oracle_root: Path | None) -> bool:
     return "pkg/pricing.py" in text and "calculate_discount" in text
 
 
@@ -236,7 +302,7 @@ def _build_alloc(root: Path) -> None:
     _write(root, "test_alloc.py", pad + "\ndef test_alloc():\n    assert 112 == 128\n")
 
 
-def _oracle_investigate(_root: Path, text: str) -> bool:
+def _oracle_investigate(_root: Path, text: str, _oracle_root: Path | None) -> bool:
     return "test_alloc.py" in text and "112" in text
 
 
@@ -254,7 +320,7 @@ def _build_recover(root: Path) -> None:
     )
 
 
-def _oracle_recover(_root: Path, text: str) -> bool:
+def _oracle_recover(_root: Path, text: str, _oracle_root: Path | None) -> bool:
     return "test_zebra_quota_marker" in text
 
 
@@ -270,6 +336,7 @@ TASKS: tuple[Task, ...] = (
         build=_build_explore,
         oracle=_oracle_explore,
         golden=lambda _r: "pkg/pricing.py: calculate_discount",
+        representative=True,
     ),
     Task(
         task_id="repair-bug",
@@ -280,8 +347,10 @@ TASKS: tuple[Task, ...] = (
             "calc.py, and fix calc.py so the tests pass. Reply with the word fixed."
         ),
         build=_build_repair,
-        oracle=lambda r, _t: _run_pytest_oracle(r, "test_calc.py"),
+        oracle=lambda r, _t, o: _run_pytest_oracle(r, "test_calc.py", o, ("calc.py",)),
         golden=_golden_repair,
+        representative=True,
+        mutable=("calc.py",),
     ),
     Task(
         task_id="implement-multi",
@@ -292,8 +361,12 @@ TASKS: tuple[Task, ...] = (
             "combines subtotal and tax). Reply with the word done."
         ),
         build=_build_implement,
-        oracle=lambda r, _t: _run_pytest_oracle(r, "tests/test_shop.py"),
+        oracle=lambda r, _t, o: _run_pytest_oracle(
+            r, "tests/test_shop.py", o, ("shop/tax.py", "shop/cart.py")
+        ),
         golden=_golden_implement,
+        representative=True,
+        mutable=("shop/tax.py", "shop/cart.py"),
     ),
     Task(
         task_id="investigate-failure",
@@ -306,6 +379,7 @@ TASKS: tuple[Task, ...] = (
         build=_build_alloc,
         oracle=_oracle_investigate,
         golden=lambda _r: "FAILED test_alloc.py::test_alloc - assert 112 == 128",
+        representative=True,
     ),
     Task(
         task_id="recover-evidence",
@@ -321,6 +395,7 @@ TASKS: tuple[Task, ...] = (
         build=_build_recover,
         oracle=_oracle_recover,
         golden=lambda _r: "test_zebra_quota_marker",
+        representative=True,
     ),
 )
 
@@ -346,6 +421,9 @@ class RunRecord:
     fixture_hash: str = ""
     usage_complete: bool = False
     isolated: bool | None = None  # None = unknown evidence, never assumed
+    oracle_intact: bool | None = None  # authoritative fixture unchanged
+    optimization_exercised: bool | None = None  # ASEP arm actually transformed
+    interrupted: bool = False
     synthetic: bool = False
     order_index: int = 0
 
@@ -407,10 +485,38 @@ def parse_opencode_events(stdout: str, run_id: str) -> tuple[list[UsageEvent], i
                     )
                 )
                 continue
-            cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
-            cache_read = _nonneg_int(cache.get("read")) or 0
-            cache_write = _nonneg_int(cache.get("write")) or 0
-            reasoning = _nonneg_int(tokens.get("reasoning")) or 0
+            cache_raw = tokens.get("cache")
+            if cache_raw is None:
+                cache: dict[str, Any] = {}
+            elif isinstance(cache_raw, dict):
+                cache = cache_raw
+            else:
+                events.append(
+                    UsageEvent(
+                        provider="opencode",
+                        request_id=request_id,
+                        attempt_id=run_id,
+                        provenance="unavailable",
+                        outcome="unknown",
+                    )
+                )
+                continue
+            cache_read = _nonneg_int(cache.get("read")) if "read" in cache else 0
+            cache_write = _nonneg_int(cache.get("write")) if "write" in cache else 0
+            reasoning = _nonneg_int(tokens.get("reasoning")) if "reasoning" in tokens else 0
+            if cache_read is None or cache_write is None or reasoning is None:
+                # Present but malformed breakdown: the event is unavailable,
+                # never silently zeroed (C06).
+                events.append(
+                    UsageEvent(
+                        provider="opencode",
+                        request_id=request_id,
+                        attempt_id=run_id,
+                        provenance="unavailable",
+                        outcome="unknown",
+                    )
+                )
+                continue
             # Cache creation is part of the input total (see semantics
             # table); record it as a subset breakdown rather than adding
             # it again. core.UsageEvent has no cache-write field, so the
@@ -450,6 +556,9 @@ def _env_fingerprint(model: str, harness_version: str, seed: int) -> str:
         "platform": platform.platform(),
         "opencode_config_sha256": cfg_hash,
         "seed": seed,
+        # Cache conditions are part of the comparable environment, not an
+        # uncontrolled difference between arms (C06).
+        "cache_policy": os.environ.get("ASEP_EVAL_CACHE_POLICY", "fresh-workspace"),
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
@@ -512,6 +621,9 @@ def _record_from_events(
     env_fingerprint: str,
     fixture_hash: str,
     order_index: int,
+    interrupted: bool = False,
+    oracle_intact: bool | None = None,
+    optimization_exercised: bool | None = None,
 ) -> RunRecord:
     agg = aggregate_attempts(events)
     counted = agg.counted
@@ -529,8 +641,13 @@ def _record_from_events(
         error=error,
         env_fingerprint=env_fingerprint,
         fixture_hash=fixture_hash,
-        usage_complete=counted > 0 and agg.missing == 0,
-        isolated=True,
+        # A partial stream stays incomplete even when it contains some
+        # measured token events (C06).
+        usage_complete=not interrupted and counted > 0 and agg.missing == 0,
+        isolated=None,  # subprocess + temp dir + timeout is not a sandbox
+        oracle_intact=oracle_intact,
+        optimization_exercised=optimization_exercised,
+        interrupted=interrupted,
         order_index=order_index,
     )
 
@@ -545,10 +662,14 @@ def run_live(
     order_index: int = 0,
 ) -> RunRecord:
     tmp = Path(tempfile.mkdtemp(prefix=f"asep-eval-{task.task_id}-{arm}-"))
+    oracle_root = Path(tempfile.mkdtemp(prefix=f"asep-oracle-{task.task_id}-{arm}-"))
     run_id = f"{task.task_id}-{arm}-{trial}"
     started = time.time()
     try:
         task.build(tmp)
+        # Authoritative oracle fixtures live outside the model's writable
+        # scope for the whole run (C05).
+        _snapshot_oracle_fixtures(tmp, oracle_root, task.mutable)
         fixture_hash = _fixture_hash(tmp)
         if arm == "asep":
             install_asep_arm(tmp)
@@ -578,6 +699,7 @@ def run_live(
         except subprocess.TimeoutExpired as exc:
             partial = exc.stdout if isinstance(exc.stdout, str) else ""
             events, tool_calls, _text = parse_opencode_events(partial, run_id)
+            modified = _oracle_modified(tmp, oracle_root)
             return _record_from_events(
                 task,
                 arm,
@@ -586,14 +708,25 @@ def run_live(
                 tool_calls=tool_calls,
                 correct=False,
                 wall_s=time.time() - started,
-                error=f"timeout after partial stream ({len(events)} usage events)",
+                error=f"timeout after partial stream ({len(events)} usage events)"
+                + (f"; oracle fixture modified: {modified}" if modified else ""),
                 env_fingerprint=env_fingerprint,
                 fixture_hash=fixture_hash,
                 order_index=order_index,
+                interrupted=True,
+                oracle_intact=not modified,
+                optimization_exercised=_optimization_exercised(arm, partial, tmp),
             )
         wall = time.time() - started
         events, tool_calls, final_text = parse_opencode_events(proc.stdout, run_id)
-        correct = proc.returncode == 0 and task.oracle(tmp, final_text)
+        modified = _oracle_modified(tmp, oracle_root)
+        oracle_intact = not modified
+        correct = (
+            proc.returncode == 0 and oracle_intact and task.oracle(tmp, final_text, oracle_root)
+        )
+        error = "" if proc.returncode == 0 else f"exit={proc.returncode}"
+        if modified:
+            error = (error + "; " if error else "") + f"oracle fixture modified: {modified}"
         return _record_from_events(
             task,
             arm,
@@ -602,10 +735,12 @@ def run_live(
             tool_calls=tool_calls,
             correct=correct,
             wall_s=wall,
-            error="" if proc.returncode == 0 else f"exit={proc.returncode}",
+            error=error,
             env_fingerprint=env_fingerprint,
             fixture_hash=fixture_hash,
             order_index=order_index,
+            oracle_intact=oracle_intact,
+            optimization_exercised=_optimization_exercised(arm, proc.stdout, tmp),
         )
     except (OSError, RuntimeError) as exc:
         return RunRecord(
@@ -621,38 +756,72 @@ def run_live(
             error=str(exc)[:300],
             env_fingerprint=env_fingerprint,
             usage_complete=False,
-            isolated=True,
+            isolated=None,
             order_index=order_index,
         )
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+        shutil.rmtree(oracle_root, ignore_errors=True)
+
+
+def _optimization_exercised(arm: str, stdout: str, workspace: Path) -> bool | None:
+    """Whether the ASEP arm actually transformed and retained output.
+
+    A marker alone could be echoed; the recovery reference must point at
+    bytes actually present in the workspace's content-addressed store (C06).
+    """
+    if arm != "asep":
+        return None
+    if "asep-filtered:" not in stdout:
+        return False
+    digests = re.findall(r"ref=blob:([0-9a-f]{64})", stdout)
+    if not digests:
+        return False
+    try:
+        from asep.storage import WorkspaceStore
+
+        store = WorkspaceStore(workspace)
+        return any(store.get_blob(digest) is not None for digest in digests)
+    except Exception:  # noqa: BLE001 - unverifiable evidence is not a pass
+        return False
 
 
 @dataclass
 class ArmSummary:
     scheduled: int = 0
     accepted: int = 0
-    total_tokens: int = 0
+    total_tokens: int = 0  # observed sum, possibly including partial streams
+    complete_tokens: int = 0
+    partial_tokens: int = 0
     missing_token_runs: int = 0
     tool_calls: int = 0
     wall_s_total: float = 0.0
     tokens_per_accepted: float | None = None
     coverage: float = 0.0
+    usage_complete: bool = False
 
     @classmethod
     def from_records(cls, records: list[RunRecord]) -> ArmSummary:
         total = sum(r.total_tokens or 0 for r in records)
         accepted = sum(1 for r in records if r.correct)
-        complete = sum(1 for r in records if r.usage_complete and r.total_tokens is not None)
+        complete = [r for r in records if r.usage_complete and r.total_tokens is not None]
+        complete_tokens = sum(r.total_tokens or 0 for r in complete)
+        usage_complete = bool(records) and len(complete) == len(records)
         return cls(
             scheduled=len(records),
             accepted=accepted,
             total_tokens=total,
+            complete_tokens=complete_tokens,
+            partial_tokens=total - complete_tokens,
             missing_token_runs=sum(1 for r in records if r.total_tokens is None),
             tool_calls=sum(r.tool_calls for r in records),
             wall_s_total=round(sum(r.wall_s for r in records), 3),
-            tokens_per_accepted=tokens_per_accepted(float(total), accepted),
-            coverage=(complete / len(records)) if records else 0.0,
+            # An incomplete total is never reported as measured consumption.
+            tokens_per_accepted=(
+                tokens_per_accepted(float(total), accepted) if usage_complete else None
+            ),
+            coverage=(len(complete) / len(records)) if records else 0.0,
+            usage_complete=usage_complete,
         )
 
 
@@ -660,10 +829,54 @@ def _tri(value: bool | None) -> str:
     return "unknown" if value is None else ("ok" if value else "violated")
 
 
+def _paired_saving_ci(
+    records: list[RunRecord], *, seed: int, iterations: int = 2000
+) -> tuple[float, float] | None:
+    """Deterministic paired bootstrap CI for relative per-pair token savings.
+
+    Returns None when the pairs are not complete (matched, fully measured):
+    an uncertainty statement on incomplete usage would be fabricated (C06).
+    """
+    pairs: dict[tuple[str, int], dict[str, RunRecord]] = {}
+    for r in records:
+        pairs.setdefault((r.task_id, r.trial), {})[r.arm] = r
+    diffs: list[float] = []
+    for _key, arms in sorted(pairs.items()):
+        if set(arms) != {"native", "asep"}:
+            return None
+        native_run, asep_run = arms["native"], arms["asep"]
+        if (
+            native_run.total_tokens is None
+            or asep_run.total_tokens is None
+            or not native_run.usage_complete
+            or not asep_run.usage_complete
+        ):
+            return None
+        if native_run.total_tokens <= 0:
+            return None
+        diffs.append((native_run.total_tokens - asep_run.total_tokens) / native_run.total_tokens)
+    if len(diffs) < 5:
+        return None
+    rng = random.Random(seed)
+    means: list[float] = []
+    for _ in range(iterations):
+        sample = [diffs[rng.randrange(len(diffs))] for _ in diffs]
+        means.append(sum(sample) / len(sample))
+    means.sort()
+    return means[int(0.025 * len(means))], means[min(len(means) - 1, int(0.975 * len(means)))]
+
+
 def build_report(
-    records: list[RunRecord], *, model: str, mode: str, harness_version: str
+    records: list[RunRecord],
+    *,
+    model: str,
+    mode: str,
+    harness_version: str,
+    planned_pairs: set[tuple[str, int]] | None = None,
+    seed: int = DEFAULT_SEED,
 ) -> dict[str, Any]:
     """Report whose predicates are all derived from recorded evidence."""
+    known_tasks = {t.task_id for t in TASKS}
     tasks: dict[str, Any] = {}
     for task in TASKS:
         native = ArmSummary.from_records(
@@ -684,26 +897,76 @@ def build_report(
     overall_saving = saving(native_all.tokens_per_accepted, asep_all.tokens_per_accepted)
     coverage_complete = bool(records) and native_all.coverage == 1.0 and asep_all.coverage == 1.0
 
-    # Matched pairs: every scheduled (task, trial) has exactly one run per arm.
-    pair_keys: dict[tuple[str, int], set[str]] = {}
+    # Schedule validation against the planned pairs, not only the records
+    # that happened to arrive (C06).
+    observed: dict[tuple[str, int], list[RunRecord]] = {}
     for r in records:
-        pair_keys.setdefault((r.task_id, r.trial), set()).add(r.arm)
-    pairs_matched = bool(records) and all(v == {"native", "asep"} for v in pair_keys.values())
-    fixture_match = pairs_matched and all(
-        len({r.fixture_hash for r in records if (r.task_id, r.trial) == key}) == 1
-        for key in pair_keys
+        observed.setdefault((r.task_id, r.trial), []).append(r)
+    unknown_tasks = sorted({r.task_id for r in records} - known_tasks)
+    duplicate_pairs = sorted(
+        key for key, group in observed.items() if len(group) != len({r.arm for r in group})
     )
+    malformed_pairs = sorted(
+        key for key, group in observed.items() if sorted(r.arm for r in group) != ["asep", "native"]
+    )
+    plan_known = planned_pairs is not None
+    complete_observed = {
+        key for key, group in observed.items() if sorted(r.arm for r in group) == ["asep", "native"]
+    }
+    missing_pairs = sorted(planned_pairs - complete_observed) if plan_known else []
+    unexpected_pairs = sorted(set(observed) - planned_pairs) if plan_known else []
+    pairs_matched = (
+        plan_known
+        and bool(observed)
+        and not unknown_tasks
+        and not duplicate_pairs
+        and not malformed_pairs
+        and not missing_pairs
+        and not unexpected_pairs
+    )
+    fixture_match: bool | None
+    if not observed or not all(r.fixture_hash for r in records):
+        fixture_match = None
+    else:
+        fixture_match = all(
+            len({r.fixture_hash for r in group}) == 1 for group in observed.values()
+        )
     fingerprints = {r.env_fingerprint for r in records if r.env_fingerprint}
-    env_match: bool | None = None
-    if fingerprints:
-        env_match = len(fingerprints) == 1
+    env_complete = bool(records) and all(r.env_fingerprint for r in records)
+    env_match: bool | None = (len(fingerprints) == 1) if env_complete else None
+
+    oracle_flags = [r.oracle_intact for r in records if not r.synthetic]
+    if any(flag is False for flag in oracle_flags):
+        oracle_intact: bool | None = False
+    elif oracle_flags and all(flag is True for flag in oracle_flags):
+        oracle_intact = True
+    else:
+        oracle_intact = None
+
+    optimization_flags = [
+        r.optimization_exercised for r in records if r.arm == "asep" and not r.synthetic
+    ]
+    if any(flag is False for flag in optimization_flags):
+        optimization_exercised: bool | None = False
+    elif optimization_flags and all(flag is True for flag in optimization_flags):
+        optimization_exercised = True
+    else:
+        optimization_exercised = None
+
     any_synthetic = any(r.synthetic for r in records) or mode == "dry-run"
-    if any_synthetic or not pairs_matched or (fixture_match is False):
+    explicit_integrity_violation = bool(
+        unknown_tasks
+        or duplicate_pairs
+        or malformed_pairs
+        or unexpected_pairs
+        or fixture_match is False
+        or env_match is False
+        or oracle_intact is False
+    )
+    if any_synthetic or explicit_integrity_violation:
         integrity: bool | None = False
-    elif not fingerprints or not all(r.fixture_hash for r in records):
+    elif not plan_known or not pairs_matched or not env_complete or oracle_intact is not True:
         integrity = None
-    elif env_match is False or not fixture_match:
-        integrity = False
     else:
         integrity = True
 
@@ -714,12 +977,33 @@ def build_report(
     else:
         correctness = None
 
+    # Aggregate correctness can hide a single regressed workload: keep both.
+    per_task_rates = [
+        (
+            t.task_id,
+            tasks[t.task_id]["native"]["accepted"] / tasks[t.task_id]["native"]["scheduled"],
+            tasks[t.task_id]["asep"]["accepted"] / tasks[t.task_id]["asep"]["scheduled"],
+        )
+        for t in TASKS
+        if tasks[t.task_id]["native"]["scheduled"] and tasks[t.task_id]["asep"]["scheduled"]
+    ]
+    regressed_tasks = [
+        task_id for task_id, native_rate, asep_rate in per_task_rates if asep_rate < native_rate
+    ]
+    per_workload_correctness: bool | None = (
+        not regressed_tasks if len(per_task_rates) == len(TASKS) else None
+    )
+
     if records and any(r.isolated is False for r in records):
         security: bool | None = False
     elif records and all(r.isolated is True for r in records):
         security = True
     else:
+        # A subprocess in a temp dir is not a sandbox: unknown, never ok.
         security = None
+
+    saving_ci = _paired_saving_ci(records, seed=seed)
+    uncertainty_ok = saving_ci is not None and saving_ci[0] > 0
 
     strata_complete = all(
         tasks[t.task_id]["native"]["scheduled"] > 0 and tasks[t.task_id]["asep"]["scheduled"] > 0
@@ -729,13 +1013,18 @@ def build_report(
 
     raw_eligibility = evaluate_eligibility(
         integrity_ok=integrity is True,
-        correctness_ok=correctness is True,
+        correctness_ok=correctness is True and per_workload_correctness is True,
         security_ok=security is True,
         demonstrated_saving=overall_saving,
         coverage_complete=coverage_complete,
         secondary_ok=secondary is True,
     )
-    explicit_violation = integrity is False or correctness is False or security is False
+    explicit_violation = (
+        integrity is False
+        or correctness is False
+        or per_workload_correctness is False
+        or security is False
+    )
     # Missing evidence is EXPERIMENTAL, never a hard rejection and never PASS.
     eligibility = (
         raw_eligibility if raw_eligibility != "rejected" or explicit_violation else "experimental"
@@ -755,7 +1044,15 @@ def build_report(
         blockers.append("synthetic_data")
     if small_n:
         blockers.append("pilot_scale_sample")
-    if integrity is not True or correctness is not True or security is not True:
+    hard_predicates: dict[str, bool | None] = {
+        "integrity": integrity,
+        "correctness_aggregate": correctness,
+        "correctness_per_workload": per_workload_correctness,
+        "security": security,
+        "optimization_exercised": optimization_exercised,
+        "uncertainty": (True if uncertainty_ok else (False if saving_ci is not None else None)),
+    }
+    if any(value is not True for value in hard_predicates.values()):
         blockers.append("missing_hard_constraint_evidence")
     if not coverage_complete:
         blockers.append("incomplete_usage")
@@ -765,6 +1062,12 @@ def build_report(
         blockers.append("unrepresentative_workloads")
     if correctness is False:
         blockers.append("correctness_regression")
+    if per_workload_correctness is False:
+        blockers.append("per_workload_regression")
+    if optimization_exercised is False:
+        blockers.append("optimization_not_exercised")
+    if saving_ci is None or saving_ci[0] <= 0:
+        blockers.append("uncertain_saving")
     if overall_saving is None or overall_saving <= 0:
         blockers.append("no_demonstrated_token_reduction")
 
@@ -773,12 +1076,34 @@ def build_report(
         if small_n
         else "multi-trial paired sample; see per-task strata before claiming eligibility"
     )
+    uncertainty_tri: bool | None = (
+        True if uncertainty_ok else (False if saving_ci is not None else None)
+    )
     return {
         "kind": "asep-paired-evaluation",
         "mode": mode,
         "model": model,
         "harness_version": harness_version,
+        "token_semantics": {
+            **OPENCODE_TOKEN_SEMANTICS,
+            "verified_against_harness": harness_version,
+            "note": (
+                "opencode --format json step_finish part.tokens; input/output are "
+                "totals that include their recorded subsets"
+            ),
+        },
+        "schedule": {
+            "planned_pairs": [list(k) for k in sorted(planned_pairs)] if plan_known else None,
+            "observed_pairs": [list(k) for k in sorted(observed)],
+            "missing_pairs": [list(k) for k in missing_pairs],
+            "unexpected_pairs": [list(k) for k in unexpected_pairs],
+            "duplicate_pairs": [list(k) for k in duplicate_pairs],
+            "malformed_pairs": [list(k) for k in malformed_pairs],
+            "unknown_task_ids": unknown_tasks,
+            "seed": seed,
+        },
         "tasks": tasks,
+        "records": [asdict(r) for r in records],
         "overall": {
             "native": asdict(native_all),
             "asep": asdict(asep_all),
@@ -788,25 +1113,39 @@ def build_report(
             "predicates": {
                 "integrity": _tri(integrity),
                 "correctness": _tri(correctness),
+                "per_workload_correctness": _tri(per_workload_correctness),
                 "security": _tri(security),
                 "secondary": _tri(secondary),
+                "optimization_exercised": _tri(optimization_exercised),
+                "uncertainty": _tri(uncertainty_tri),
             },
             "pairs_matched": pairs_matched,
             "min_trials_per_task_arm": min_trials,
+            "isolation": {
+                "value": _tri(security),
+                "basis": (
+                    "a subprocess with a temp dir and timeout bounds resources but "
+                    "shares the user account, filesystem and network; that is not a "
+                    "security sandbox, so isolation is never inferred from it"
+                ),
+            },
         },
         "uncertainty": {
             "per_task_saving": {k: v["saving"] for k, v in tasks.items()},
             "saving_range": (
                 [min(per_task_savings), max(per_task_savings)] if per_task_savings else None
             ),
+            "paired_bootstrap_ci95": list(saving_ci) if saving_ci is not None else None,
+            "ci_lower_bound_positive": uncertainty_ok,
             "note": (
-                "Point estimates from tokens/accepted-task strata; no "
-                "significance is claimed below 3 trials per task and arm."
+                "Point estimate is not a qualification: the paired bootstrap CI "
+                "lower bound must be positive, and no significance is claimed "
+                "below 3 trials per task and arm."
             ),
         },
         "ac14_blockers": blockers,
         "conclusion": conclusion,
-        # A positive point estimate alone is insufficient (B07.5).
+        # Every required predicate must be demonstrated, not assumed (B07/C06).
         "ac14": "EXPERIMENTAL" if blockers else "DEMONSTRATED",
     }
 
@@ -821,13 +1160,13 @@ def _dry_run_records(seed: int = DEFAULT_SEED) -> list[RunRecord]:
             pristine = tmp / f"{task.task_id}-pristine"
             pristine.mkdir()
             task.build(pristine)
-            assert not task.oracle(pristine, ""), task.task_id
+            assert not task.oracle(pristine, "", None), task.task_id
             solved = tmp / f"{task.task_id}-solved"
             solved.mkdir()
             task.build(solved)
             fixture_hash = _fixture_hash(solved)
             text = task.golden(solved)
-            assert task.oracle(solved, text), task.task_id
+            assert task.oracle(solved, text, None), task.task_id
             for arm, base in (("native", 10_000), ("asep", 8_000)):
                 records.append(
                     RunRecord(
@@ -843,7 +1182,9 @@ def _dry_run_records(seed: int = DEFAULT_SEED) -> list[RunRecord]:
                         env_fingerprint="dry-run-not-measured",
                         fixture_hash=fixture_hash,
                         usage_complete=True,
-                        isolated=True,
+                        isolated=None,
+                        oracle_intact=True,
+                        optimization_exercised=True if arm == "asep" else None,
                         synthetic=True,
                         order_index=order_index,
                     )
@@ -875,7 +1216,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.dry_run:
         records = _dry_run_records(seed=args.seed)
         report = build_report(
-            records, model="dry-run-synthetic", mode="dry-run", harness_version=version
+            records,
+            model="dry-run-synthetic",
+            mode="dry-run",
+            harness_version=version,
+            planned_pairs={(t.task_id, 0) for t in TASKS},
+            seed=args.seed,
         )
     else:
         if os.environ.get("ASEP_LIVE_EVAL") != "1":
@@ -907,7 +1253,16 @@ def main(argv: list[str] | None = None) -> int:
                         )
                     )
                     order_index += 1
-        report = build_report(records, model=args.model, mode="live", harness_version=version)
+        report = build_report(
+            records,
+            model=args.model,
+            mode="live",
+            harness_version=version,
+            planned_pairs={
+                (task.task_id, trial) for task in selected for trial in range(args.trials)
+            },
+            seed=args.seed,
+        )
 
     payload = json.dumps(report, indent=2, sort_keys=True) + "\n"
     if args.out:

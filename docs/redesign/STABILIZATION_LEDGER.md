@@ -137,3 +137,52 @@ root-cause fix, GREEN verification. No commit/push (not authorized).
 - Empirical token-efficiency qualification: **NOT QUALIFIED**.
 - Not production-ready while live-harness and AC-14 blockers remain.
   No commit/push performed (not authorized by this directive).
+
+## Final correctness closure addendum (2026-12-09, baseline `2e51f84`)
+
+Sequential C01–C06. The new regression suite was also run against a clean
+worktree at `2e51f84` to record RED evidence: **25 failed / 5 passed** of 30
+tests (`test_residual_c01.py`, `c02`, `c03`, `c04`, `c05_c06`). After the
+fixes all 30 pass, and the full suite is green (below). No commit/push.
+
+| ID | Severity | Status | Root cause | Reproduction test | Fix | Verification evidence |
+|---|---|---|---|---|---|---|
+| C01 | High | RESOLVED (local) | Remote run `48204814445` died before jobs: workflow-level `env` referenced `matrix.python-version`, which is unavailable there | `actionlint` (RED: 2 errors on line 12) + `test_residual_c01.py` | moved `UV_PYTHON` into `jobs.verify.env`; Bun pin, explicit matrix interpreter, in-env version asserts and the never-skipped bridge step preserved | `actionlint` → 0; workflow regression test GREEN; remote CI **not claimed** until both matrix jobs actually pass on GitHub |
+| C02 | High | RESOLVED | Anchor dependencies were optional; dedup could discard a mandatory candidate; span merge applied one file-wide mandatory flag; unknown truncation could erase `budget-unsatisfiable` | `test_residual_c02.py` (5 tests, 4 RED at baseline) | `Candidate.mandatory`; direct dependencies of explicit anchors are required (deeper hops stay optional, query seeds never confer mandatory status); dedup upgrades instead of dropping; mandatory tracked per merged span; `_cap_unknown` prioritizes budget diagnostics | budget pressure on anchor+dependency → PARTIAL/`budget-unsatisfiable`; two-hop drop stays SUFFICIENT; dedup and span-merge tests GREEN |
+| C03 | High | RESOLVED | Backfill trusted live bytes without comparing the snapshot digest, wrote without generation/identity binding, and counted coverage by row count; coverage was marked complete even when reads failed | `test_residual_c03.py` (9 tests; 7 RED at baseline) | new `fts_coverage(ref_id, version_digest, generation)` maintained transactionally with `file_fts`; backfill accepts only digest-verified bodies and publishes under `BEGIN IMMEDIATE` with expected generation + per-source version recheck; search requires coverage by identity/version/generation and a real FTS row, else scan fallback; bodies use the same `errors="replace"` decoding as the reference scan | migration, stale worker, stale version, unavailable source, rollback, restart, FTS availability transition, non-UTF8 differential tests GREEN |
+| C04 | High | RESOLVED | An existing content-addressed blob was reused without verifying its bytes; purge unlinked files before committing, so a failed transaction restored associations without data; no directory fsync ordered file entry before DB commit; GC could race a concurrent retain | `test_residual_c04.py` (3 tests; 2 RED at baseline) | `_ensure_blob_bytes` verifies an existing blob and explicitly repairs corruption from the bytes in hand, fsyncs the subdirectory; `put_blob` publishes file+association under the DB write lock; purge commits retention first, then unlinks each orphan under a write-lock recheck | corrupted-blob repair, injected purge failure (association + bytes intact), controlled unlink/retain race GREEN; B05/B06 suites still GREEN |
+| C05 | High | RESOLVED (oracle independence); isolation remains UNKNOWN | Oracles ran the tests sitting in the model's writable directory, and live records defaulted `isolated=True` | `test_residual_c05_c06.py` (C05 tests RED at baseline) | oracle-owned fixtures snapshotted outside the task scope before the run; unexpected modifications/deletions are an integrity failure; the oracle executes in a fresh dir with model-owned mutable files plus authoritative copies; `isolated` is `None` because subprocess+tempdir+timeout is not a sandbox | tampered-test test still fails the authoritative oracle; allowed `calc.py` edit passes with unchanged oracle identity; isolation recorded as unknown (`bwrap` exists on this host but is not used by the pipeline, so its presence proves nothing) |
+| C06 | High | RESOLVED (harness); AC-14 stays EXPERIMENTAL | Pair matching only validated arrived records; interrupted streams could look complete; numeric fields were coerced; isolation/representativeness had defaults; correctness was aggregate-only; no uncertainty analysis, no proof the ASEP arm transformed anything, and no raw evidence was persisted | `test_residual_c05_c06.py` (C06 tests RED at baseline) | schedule validated against planned pairs (missing/extra/duplicate/unknown ids); strict integer token fields; `interrupted` forces incomplete; per-workload correctness separated from aggregate; deterministic paired bootstrap CI must have a positive lower bound; `optimization_exercised` is evidence from the ASEP stream; isolation never inferred; explicit per-task `representative`; env fingerprint includes cache policy; report persists raw records, schedule and token semantics | duplicate/missing/unknown/empty-fingerprint rejection, partial-usage preservation, malformed-value rejection, per-workload separation, non-significant CI blocker, optimization-evidence blocker and machine-readable evidence tests GREEN |
+
+### Final gates (actuals)
+
+- `uv sync --locked` → 0; `ruff check .` → 0; `ruff format --check .` → 0
+  (65 files); `mypy --strict src/asep` → 0 (16 files); `actionlint` → 0.
+- `pytest --cov=asep --cov-branch` → **350 passed**, coverage **79%**.
+- `pip-audit` → 0 (clean; `asep` itself is not on PyPI, expected skip).
+- `uv build` → 0; wheel-from-sdist build → 0; wheel installed in a clean
+  Python 3.14.10 venv → full suite + CLI smoke pass; Bun 1.4.5 bridge
+  fixtures 6/6.
+- Paired-evaluation dry run → 0, `ac14=EXPERIMENTAL`, blockers
+  `[synthetic_data, pilot_scale_sample, missing_hard_constraint_evidence]`.
+- pyperf regression A/B on the same loaded host (120-file fixture; load
+  average ≈3): warm index 71.1 ms vs 76.7 ms baseline, anchor 116.7 vs
+  112.2 ms, lexical 136.0 vs 133.5 ms; warm minimum 60.1 vs 61.8 ms.
+  Within noise, no material regression. Because the host was loaded,
+  absolute numbers are not used for claims; the reproducible reference
+  remains `benchmarks/results/bench-b09-candidate.json`.
+- Targeted mutation on `core/context.py` only (changed core file; 224
+  mutants): 133 killed, 91 survived. `admit_items` mutants were all
+  killed; survivors are rendering/serialization/tie-break mutants (many
+  equivalent formatting-only), consistent with the previously recorded
+  core residuals. No exhaustive rerun.
+
+### Qualifications after closure
+
+- Deterministic correctness: **QUALIFIED** (350 tests, strict gates,
+  targeted mutation triaged).
+- Live harness compatibility: **PARTIAL** (unchanged; live Claude and
+  Antigravity probes still unavailable here).
+- Empirical token efficiency: **NOT QUALIFIED** (AC-14 EXPERIMENTAL;
+  isolation is UNKNOWN and no authorized live evaluation exists).
+- Remote CI: **not claimed** until the pushed workflow actually passes.
