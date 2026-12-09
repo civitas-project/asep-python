@@ -298,8 +298,8 @@ def _oracle_modified(task_root: Path, oracle_root: Path) -> list[str]:
     return modified
 
 
-def _oracle_exec_dir(task_root: Path, oracle_root: Path, mutable: tuple[str, ...]) -> Path:
-    """Fresh dir: model-owned files + authoritative oracle copies."""
+def _oracle_exec_dir(task_root: Path, mutable: tuple[str, ...]) -> Path:
+    """Fresh writable dir containing only the model-owned mutable files."""
     exec_dir = Path(tempfile.mkdtemp(prefix="asep-oracle-run-"))
     for rel in mutable:
         src = task_root / rel
@@ -307,44 +307,71 @@ def _oracle_exec_dir(task_root: Path, oracle_root: Path, mutable: tuple[str, ...
             dest = exec_dir / rel
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(src, dest)
-    for path in oracle_root.rglob("*"):
-        if path.is_file():
-            dest = exec_dir / path.relative_to(oracle_root)
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(path, dest)
     return exec_dir
+
+
+def _site_packages() -> str:
+    candidate = (
+        Path(sys.prefix)
+        / "lib"
+        / f"python{sys.version_info.major}.{sys.version_info.minor}"
+        / "site-packages"
+    )
+    return str(candidate) if candidate.is_dir() else ""
 
 
 def _run_pytest_oracle(
     root: Path, target: str, oracle_root: Path | None, mutable: tuple[str, ...]
 ) -> bool:
-    """Independent oracle: run the authoritative tests in a subprocess.
+    """Independent oracle executed inside the validated bubblewrap sandbox.
 
-    When a snapshot is supplied, tests come from outside the model's writable
-    scope and only `mutable` files are taken from the task directory. A
-    subprocess, temp dir and timeout bound resources but are NOT a security
-    sandbox; isolation is therefore never inferred from them (C05).
+    Authoritative tests stay in `oracle_root`, which is bound read-only, while
+    model-owned files live in a fresh writable directory. Execution fails
+    closed when the sandbox cannot be established: model-modified code is
+    never executed directly in the host environment (S03).
     """
-    exec_dir = root if oracle_root is None else _oracle_exec_dir(root, oracle_root, mutable)
-    env = {
-        "PATH": os.environ.get("PATH", ""),
-        "PYTHONDONTWRITEBYTECODE": "1",
-        "HOME": str(exec_dir),
-        "PYTHONPATH": str(exec_dir),
-    }
+    exec_dir = root if oracle_root is None else _oracle_exec_dir(root, mutable)
+    home = Path(tempfile.mkdtemp(prefix="asep-oracle-home-"))
+    target_path = oracle_root / target if oracle_root is not None else root / target
+    pythonpath = [str(exec_dir)]
+    site = _site_packages()
+    if site:
+        pythonpath.append(site)
+    if oracle_root is not None:
+        pythonpath.append(str(oracle_root))
     try:
         proc = subprocess.run(
-            [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", target],
+            _sandbox_argv(
+                [
+                    sys.executable,
+                    "-m",
+                    "pytest",
+                    "-q",
+                    "-p",
+                    "no:cacheprovider",
+                    str(target_path),
+                ],
+                workspace=exec_dir,
+                home=home,
+                read_only=(oracle_root,) if oracle_root is not None else (),
+            ),
             cwd=exec_dir,
             capture_output=True,
             text=True,
             timeout=120,
-            env=env,
+            env=_sandbox_env(
+                home=home,
+                extra={
+                    "PYTHONDONTWRITEBYTECODE": "1",
+                    "PYTHONPATH": os.pathsep.join(pythonpath),
+                },
+            ),
             check=False,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, RuntimeError, subprocess.TimeoutExpired):
         return False
     finally:
+        shutil.rmtree(home, ignore_errors=True)
         if exec_dir is not root:
             shutil.rmtree(exec_dir, ignore_errors=True)
     return proc.returncode == 0
@@ -1615,11 +1642,22 @@ def _sandbox_ro_binds() -> list[str]:
     if exe:
         resolved = str(Path(exe).resolve())
         args += ["--ro-bind", resolved, resolved]
-    base_prefix = getattr(sys, "base_prefix", "")
-    if base_prefix and Path(base_prefix).exists() and not base_prefix.startswith("/usr"):
-        # The ASEP bridge runs the project interpreter; its stdlib must be visible.
-        args += ["--ro-bind", base_prefix, base_prefix]
+    seen: set[str] = set()
+    for prefix in (getattr(sys, "base_prefix", ""), sys.prefix):
+        if not prefix or prefix in seen or not Path(prefix).exists():
+            continue
+        seen.add(prefix)
+        if prefix.startswith("/usr"):
+            continue
+        # The ASEP bridge and the oracle run the project interpreter; its
+        # stdlib and installed packages must be visible read-only.
+        args += ["--ro-bind", prefix, prefix]
     return args
+
+
+def _sandbox_signature() -> tuple[str, ...]:
+    """Identity of the effective sandbox configuration (binary + mounts)."""
+    return (shutil.which("bwrap") or "", *_sandbox_ro_binds())
 
 
 def _sandbox_argv(
@@ -1628,6 +1666,8 @@ def _sandbox_argv(
     workspace: Path,
     home: Path,
     bwrap: str | None = None,
+    read_only: tuple[Path, ...] = (),
+    ready_marker: Path | None = None,
 ) -> list[str]:
     """The bubblewrap invocation used by every live run (fail closed)."""
     binary = bwrap or shutil.which("bwrap")
@@ -1637,7 +1677,18 @@ def _sandbox_argv(
     if exe:
         # Execute the bound binary directly: PATH inside is intentionally minimal.
         command = [str(Path(exe).resolve()), *command[1:]]
-    return [
+    if ready_marker is not None:
+        # Written only after bwrap initialized and started the payload, so a
+        # failed sandbox setup is distinguishable from a failing harness.
+        command = [
+            _shell_path(),
+            "-c",
+            'echo ok > "$1" && shift && exec "$@"',
+            "asep-sandbox",
+            str(ready_marker),
+            *command,
+        ]
+    argv = [
         binary,
         *_sandbox_ro_binds(),
         "--tmpfs",
@@ -1657,10 +1708,10 @@ def _sandbox_argv(
         "--bind",
         str(home),
         str(home),
-        "--chdir",
-        str(workspace),
-        *command,
     ]
+    for path in read_only:
+        argv += ["--ro-bind", str(path), str(path)]
+    return [*argv, "--chdir", str(workspace), *command]
 
 
 def _shell_path() -> str:
@@ -1774,8 +1825,10 @@ def _sandbox_validation(
         shutil.rmtree(root, ignore_errors=True)
 
 
-@lru_cache(maxsize=1)
-def _cached_sandbox_validation() -> dict[str, bool]:
+@lru_cache(maxsize=8)
+def _cached_sandbox_validation(signature: tuple[str, ...]) -> dict[str, bool]:
+    # The signature is the cache key: a changed configuration revalidates.
+    _ = signature
     return _sandbox_validation()
 
 
@@ -1798,6 +1851,7 @@ def _isolation_evidence(
             ).stdout.strip()
         except (OSError, subprocess.TimeoutExpired):
             version = ""
+    signature = _sandbox_signature()
     if not bwrap:
         return {
             "facility": "bubblewrap",
@@ -1806,12 +1860,17 @@ def _isolation_evidence(
             "version": None,
             "used": False,
             "validated": False,
+            "state": "unavailable",
+            "signature": list(signature),
+            "complete": False,
             "guarantees": {},
             "network": "unavailable: no isolation facility",
             "basis": "bubblewrap is required for live evaluation; none is installed",
         }
     guarantees = (
-        _cached_sandbox_validation() if probe_runner is None else _sandbox_validation(probe_runner)
+        _cached_sandbox_validation(signature)
+        if probe_runner is None
+        else _sandbox_validation(probe_runner)
     )
     validated = bool(guarantees) and all(guarantees.values())
     return {
@@ -1821,6 +1880,11 @@ def _isolation_evidence(
         "version": version or None,
         "used": True,
         "validated": validated,
+        "state": "validated" if validated else ("failed" if guarantees else "unknown"),
+        "signature": list(signature),
+        # Partial guarantees are never presented as complete security
+        # isolation: egress filtering is unavailable.
+        "complete": False,
         "guarantees": dict(guarantees),
         "network": (
             "shared: bubblewrap cannot filter egress without an approved proxy; "
@@ -2021,8 +2085,21 @@ def run_live(
             model,
             prompt_for(task, arm),
         ]
-        # Isolation is mandatory for a live run: no sandbox, no execution.
-        sandbox_cmd = _sandbox_argv(cmd, workspace=tmp, home=sandbox_home)
+        # Isolation is mandatory for a live run, and the evidence must match
+        # the effective configuration actually being executed: no sandbox, no
+        # execution, and no claim from a stale validation.
+        isolation = _isolation_evidence()
+        if (
+            isolation.get("validated") is not True
+            or tuple(isolation.get("signature") or ()) != _sandbox_signature()
+        ):
+            raise RuntimeError(
+                "isolation unavailable or not validated for the effective sandbox configuration"
+            )
+        ready_marker = sandbox_home / ".sandbox-ready"
+        sandbox_cmd = _sandbox_argv(
+            cmd, workspace=tmp, home=sandbox_home, ready_marker=ready_marker
+        )
         env = _sandbox_env(
             home=sandbox_home,
             passthrough=_passthrough_env(),
@@ -2080,7 +2157,7 @@ def run_live(
                 token_semantics_verified=token_semantics_state(semantics),
                 arm_config=arm_config,
                 arm_config_verified=arm_config_verified,
-                isolated=True,
+                isolated=ready_marker.is_file(),
                 instrumentation_s=instrumentation_s,
             )
         wall = time.time() - started
@@ -2121,7 +2198,7 @@ def run_live(
             token_semantics_verified=token_semantics_state(semantics),
             arm_config=arm_config,
             arm_config_verified=arm_config_verified,
-            isolated=True,
+            isolated=ready_marker.is_file(),
             instrumentation_s=instrumentation_s,
         )
     except (OSError, RuntimeError) as exc:

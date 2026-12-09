@@ -80,6 +80,21 @@ def test_d04_timeout_bytes_output_is_preserved(tmp_path: Path, monkeypatch) -> N
     def timeout_run(*_args, **_kwargs):  # type: ignore[no-untyped-def]
         raise subprocess.TimeoutExpired(["opencode"], 1, output=partial)
 
+    # The isolation probes use subprocess too; bind validated evidence so this
+    # test exercises the timeout path rather than the sandbox probes.
+    monkeypatch.setattr(
+        ev,
+        "_isolation_evidence",
+        lambda: {
+            "facility": "bubblewrap",
+            "available": True,
+            "used": True,
+            "validated": True,
+            "signature": list(ev._sandbox_signature()),
+            "guarantees": {"probe": True},
+            "network": "shared",
+        },
+    )
     monkeypatch.setattr(ev.subprocess, "run", timeout_run)
     result = ev.run_live(ev.TASKS[0], "native", 0, "model", harness_version="1.2.3")
     assert result.interrupted is True

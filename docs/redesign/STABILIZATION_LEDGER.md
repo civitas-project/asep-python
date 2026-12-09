@@ -340,3 +340,46 @@ sandbox alone cannot provide it.
 - Execution environment: **verified (bubblewrap)**; network shared.
 - Live measurements: **unavailable** (not authorized).
 - AC-14: **EXPERIMENTAL**.
+
+## Sandbox integration closure (S02–S05, 2026-12-09, baseline `2baa0f0`)
+
+| ID | Status | Root cause / scope | Fix | Regression evidence |
+|---|---|---|---|---|
+| S02 | RESOLVED | The test asserted a literal executable name (`/usr/bin/true`); on CI the same executable resolved as `/usr/bin/gnutrue`. Controlled fixture (`tool` → `tool-real`) reproduced the literal assertion failing | Assertions now verify executable identity with `os.path.samefile`, independent of host naming. No production change | Fixture: old assertion FAIL, identity assertion true; `tests/test_sandbox_isolation.py` passes |
+| S03 | RESOLVED | `_run_pytest_oracle` executed model-modified code (and imported authoritative tests) as a plain host subprocess | Oracle runs inside the approved bubblewrap sandbox: authoritative `oracle_root` bound read-only, only mutable model files in a fresh writable dir, private HOME, env allowlist, minimal PYTHONPATH. Fails closed when isolation is unavailable | `test_pytest_oracle_runs_inside_the_sandbox` (RED: host marker visible and authoritative test writable), `test_pytest_oracle_fails_closed_without_isolation` (RED: forbidden host execution) |
+| S04 | RESOLVED | `run_live` set `isolated=True` from command construction alone; validation cache was not keyed by configuration; evidence had no state distinction | `_sandbox_signature()` (bwrap binary + read-only mounts) keys the validation cache; evidence reports `state` (`validated`/`failed`/`unknown`/`unavailable`) and `complete=false` with shared network; `run_live` requires a matching validated signature and sets `isolated` only from a ready marker written after bwrap initialization | Cache-key test (RED: signature not accepted), failed-initialization test (RED: was True), unavailable case; `isolated` is False when bwrap never starts the payload |
+| S05 | RESOLVED (real runtime probes) | A version probe does not prove ASEP runs inside the sandbox | `tests/test_sandbox_runtime.py` executes, inside bwrap: harness version, Python packages (`asep`, `mcp`, `pytest`), ASEP CLI (`index`, `context`, `filter-output`, `status`), exact current-version recovery (historical explicitly `stale` without a retained snapshot), and project bridge loading (`loading plugin .../.opencode/plugins/asep`) in the ASEP arm only | 4 runtime probes pass; native arm shows no ASEP plugin load |
+
+### Validated sandbox guarantees (actual probes)
+
+`host_home_hidden`, `host_tmp_private`, `host_read_only`,
+`workspace_writable`, `credentials_allowlisted`, `pid_isolated`,
+`harness_runs` → all true. Network egress remains **shared** (no approved
+filtering proxy); `complete` is therefore false and no complete security
+isolation is claimed.
+
+### Remaining limitations
+
+- Network egress is not isolated.
+- Model request success is unverified (listing only); `cache.write`
+  accounting is UNKNOWN; complete provider usage is unverified until live runs.
+- Native arm host exposure: the project interpreter is visible to both arms.
+- Pilot scale (3 trials × 4 tasks) is not qualification.
+
+### Gates (actuals)
+
+- `uv sync --locked` → 0; `ruff check .` → 0; `ruff format --check .` → 0
+  (74 files); `mypy --strict src/asep` → 0 (16 files).
+- `pytest --cov=asep --cov-branch` → **447 passed**, branch coverage **79%**.
+- `pip-audit` → 0; `uv build` → 0 (sdist + wheel).
+- Pilot dry run → 0, scope `pilot`, 12 planned pairs / 24 runs,
+  `ac14=EXPERIMENTAL`.
+- Readiness report → 0, `pilot_state=READY_FOR_AUTHORIZED_PILOT`,
+  `readiness=ready-not-authorized`; only blocker
+  `live_evaluation_not_authorized`; `execution_environment=verified`.
+
+### Empirical readiness verdict
+
+**READY_FOR_AUTHORIZED_PILOT** (execution environment verified; live
+measurements still unauthorized and unqualified). AC-14 stays
+**EXPERIMENTAL**.

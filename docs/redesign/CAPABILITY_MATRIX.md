@@ -88,3 +88,15 @@ Config location (workspace): `.agents/hooks.json`.
 | Empirical pilot | **READY_FOR_AUTHORIZED_PILOT** | `benchmarks/pilot.toml` validated, offline dry run passed, isolation validated; live evaluation still requires `ASEP_LIVE_EVAL=1` |
 | Live measurements | **UNAVAILABLE** | No authorized live run exists; nothing is qualified from a dry run |
 | Empirical token savings | **EXPERIMENTAL** | AC-14 cannot qualify without authorized, isolated, complete-accounting evidence |
+
+## Sandbox integration closure (S02–S05)
+
+| Evidence | State | Notes |
+|---|---|---|
+| Executable identity assertions | PORTABLE | Identity via `os.path.samefile`; a controlled `tool` → `tool-real` fixture reproduces the old host-specific failure. No production change |
+| Correctness oracle execution | SANDBOXED | `_run_pytest_oracle` executes inside bubblewrap; authoritative tests are read-only, model files are the only writable inputs, private HOME, env allowlist; fails closed |
+| Isolation claim binding | EVIDENCE-BOUND | Signature (binary + mounts) keys the cache; states `validated`/`failed`/`unknown`/`unavailable`; `isolated` comes from a post-initialization marker, never from command construction |
+| Sandbox guarantees (probes) | **VALIDATED** | host home and `/tmp` hidden, host read-only, workspace writable, credentials allowlisted, pid namespace isolated, harness executes |
+| Runtime smoke (inside sandbox) | **PASS** | Harness version, Python packages, ASEP CLI (`index`/`context`/`filter-output`/`status`), exact recovery (historical `stale` explicit), bridge load in the ASEP arm only |
+| Network egress | **SHARED (limitation)** | Bubblewrap alone cannot filter egress; no approved proxy exists. `complete=false`; no complete security isolation is claimed |
+| Empirical readiness | **READY_FOR_AUTHORIZED_PILOT** | Execution environment verified; live evaluation still requires `ASEP_LIVE_EVAL=1` |

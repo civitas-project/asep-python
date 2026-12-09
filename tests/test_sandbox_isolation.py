@@ -7,6 +7,7 @@ against the available facility; availability alone is never validation.
 from __future__ import annotations
 
 import importlib.util
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -76,7 +77,28 @@ def test_sandbox_argv_binds_workspace_after_private_tmp(tmp_path: Path) -> None:
     bind = argv.index("--bind", argv.index("--tmpfs"))
     assert argv[bind + 1 : bind + 3] == [str(workspace), str(workspace)]
     assert str(home) in argv
-    assert argv[-1] == "/usr/bin/true"
+    # Executable identity, not a host-specific resolved name (S02).
+    assert os.path.samefile(argv[-1], "/usr/bin/true")
+
+
+def test_sandbox_argv_resolves_executable_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A controlled fixture where the invoked name differs from the target."""
+    real = tmp_path / "tool-real"
+    real.write_text("#!/bin/sh\n", encoding="utf-8")
+    real.chmod(0o755)
+    invoked = tmp_path / "tool"
+    invoked.symlink_to(real)
+    monkeypatch.setattr(ev.shutil, "which", lambda name: str(invoked) if name == "tool" else None)
+    workspace = tmp_path / "workspace"
+    home = tmp_path / "home"
+    workspace.mkdir()
+    home.mkdir()
+    argv = ev._sandbox_argv(["tool"], workspace=workspace, home=home, bwrap="/usr/bin/bwrap")
+    # The effective executable is the resolved target, not the invoked name.
+    assert argv[-1] != str(invoked)
+    assert os.path.samefile(argv[-1], invoked)
 
 
 # -- evidence derivation -----------------------------------------------------
@@ -106,6 +128,8 @@ def test_isolation_evidence_requires_every_probe(monkeypatch: pytest.MonkeyPatch
     # Network filtering is not available from bubblewrap alone; it is recorded
     # as a limitation, never silently dropped.
     assert str(evidence["network"]).startswith("shared")
+    assert evidence["state"] == "failed"
+    assert evidence["complete"] is False
 
 
 def test_isolation_evidence_validated_only_when_all_probes_pass(
@@ -119,6 +143,8 @@ def test_isolation_evidence_validated_only_when_all_probes_pass(
     assert isinstance(guarantees, dict)
     assert set(guarantees) == REQUIRED_GUARANTEES
     assert all(guarantees.values())
+    assert evidence["state"] == "validated"
+    assert evidence["complete"] is False  # network egress remains shared
 
 
 def test_probe_specs_are_self_contained_and_cover_the_guarantees(
@@ -170,13 +196,65 @@ def test_run_live_refuses_unsandboxed_execution(monkeypatch: pytest.MonkeyPatch)
     assert record.isolated is not True
 
 
+# -- S04: isolation claims are bound to effective evidence -------------------
+
+
+def _validated_isolation() -> dict[str, object]:
+    return {
+        "facility": "bubblewrap",
+        "available": True,
+        "used": True,
+        "validated": True,
+        "signature": list(ev._sandbox_signature()),
+        "guarantees": {"probe": True},
+        "network": "shared",
+    }
+
+
+def test_cached_validation_is_keyed_by_effective_configuration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[int] = []
+
+    def fake_validation(runner: object = None) -> dict[str, bool]:
+        calls.append(1)
+        return {"probe": True}
+
+    monkeypatch.setattr(ev, "_sandbox_validation", fake_validation)
+    ev._cached_sandbox_validation.cache_clear()
+    first = ev._cached_sandbox_validation(("bwrap", "/usr"))
+    again = ev._cached_sandbox_validation(("bwrap", "/usr"))
+    changed = ev._cached_sandbox_validation(("bwrap", "/usr", "/extra"))
+    assert first == again == changed
+    assert len(calls) == 2  # unchanged configuration reuses; a change revalidates
+
+
+def test_run_live_marks_failed_initialization_as_not_isolated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(ev, "_isolation_evidence", _validated_isolation)
+    monkeypatch.setattr(ev, "_sandbox_argv", lambda command, **kwargs: ["SANDBOX", *command])
+    monkeypatch.setattr(
+        ev.subprocess,
+        "run",
+        lambda argv, **kwargs: ev.subprocess.CompletedProcess(
+            argv, 1, stdout="", stderr="bwrap: setup failed"
+        ),
+    )
+    record = ev.run_live(_task(), "native", 0, "opencode/subq-savant-1.4-free")
+    assert record.isolated is False
+
+
 def test_run_live_executes_the_harness_inside_the_sandbox(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     captured: dict[str, object] = {}
 
-    def fake_sandbox(command: list[str], **_kwargs: object) -> list[str]:
+    def fake_sandbox(command: list[str], **kwargs: object) -> list[str]:
         captured["command"] = command
+        marker = kwargs.get("ready_marker")
+        if marker is not None:
+            Path(str(marker)).write_text("ok", encoding="utf-8")
         return ["SANDBOX", *command]
 
     def fake_run(argv: list[str], **kwargs: object) -> object:
@@ -184,6 +262,7 @@ def test_run_live_executes_the_harness_inside_the_sandbox(
         captured["env"] = kwargs.get("env")
         return ev.subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
 
+    monkeypatch.setattr(ev, "_isolation_evidence", _validated_isolation)
     monkeypatch.setattr(ev, "_sandbox_argv", fake_sandbox)
     monkeypatch.setattr(ev.subprocess, "run", fake_run)
     monkeypatch.setenv("ASEP_TEST_HOST_SECRET", "leak")
@@ -204,3 +283,58 @@ def test_real_bwrap_probes_validate_this_host() -> None:
     evidence = ev._isolation_evidence()
     assert evidence["available"] is True
     assert evidence["validated"] is True, evidence
+
+
+# -- S03: correctness oracles execute inside the sandbox ---------------------
+
+
+def _oracle_task_root(tmp_path: Path) -> Path:
+    root = tmp_path / "task"
+    root.mkdir()
+    (root / "impl.py").write_text("VALUE = 1\n", encoding="utf-8")
+    return root
+
+
+@pytest.mark.skipif(
+    shutil.which("bwrap") is None, reason="bubblewrap is required for the real oracle probe"
+)
+def test_pytest_oracle_runs_inside_the_sandbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _oracle_task_root(tmp_path)
+    oracle = tmp_path / "oracle"
+    oracle.mkdir()
+    marker = tmp_path / "host-marker"
+    marker.write_text("host only", encoding="utf-8")
+    (oracle / "test_probe.py").write_text(
+        "import os, pathlib\n"
+        "def test_hidden():\n"
+        f"    assert not pathlib.Path({str(marker)!r}).exists()\n"
+        "    assert 'ASEP_ORACLE_HOST_SECRET' not in os.environ\n"
+        "def test_authoritative_read_only():\n"
+        "    p = pathlib.Path(__file__)\n"
+        "    try:\n"
+        "        p.write_text('tampered')\n"
+        "    except OSError:\n"
+        "        return\n"
+        "    raise AssertionError('authoritative test was writable')\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ASEP_ORACLE_HOST_SECRET", "leak")
+    assert ev._run_pytest_oracle(root, "test_probe.py", oracle, ("impl.py",)) is True
+
+
+def test_pytest_oracle_fails_closed_without_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _oracle_task_root(tmp_path)
+    oracle = tmp_path / "oracle"
+    oracle.mkdir()
+    (oracle / "test_probe.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+    monkeypatch.setattr(ev.shutil, "which", lambda name: None)
+
+    def forbidden(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("oracle executed without isolation")
+
+    monkeypatch.setattr(ev.subprocess, "run", forbidden)
+    assert ev._run_pytest_oracle(root, "test_probe.py", oracle, ("impl.py",)) is False
