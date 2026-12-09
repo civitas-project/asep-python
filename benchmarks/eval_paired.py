@@ -119,10 +119,15 @@ class TokenSemanticsEvidence:
         )
 
     @property
+    def consistent(self) -> bool:
+        """No contradiction was observed, even if a subset was never exercised."""
+        return self.version_match and not self.violations
+
+    @property
     def verified(self) -> bool:
         # A version string alone is not evidence: the subset relationships
         # must have been exercised and hold on real events.
-        return self.version_match and not self.violations and not self.reasons
+        return self.consistent and not self.reasons
 
 
 def validate_token_semantics(
@@ -173,6 +178,19 @@ def validate_token_semantics(
         violations=tuple(violations),
         reasons=tuple(reasons),
     )
+
+
+def token_semantics_state(evidence: TokenSemanticsEvidence) -> bool | None:
+    """True=verified, None=consistent but unexercised, False=contradicted.
+
+    A subset that is legitimately zero in one run is not a failure; it only
+    means that run cannot by itself verify the relationship.
+    """
+    if evidence.verified:
+        return True
+    if evidence.consistent:
+        return None
+    return False
 
 
 def _nonneg_int(value: Any) -> int | None:
@@ -1021,10 +1039,18 @@ def pilot_readiness(
     available_models: list[str] | None,
     opencode_available: bool,
     repository_root: Path | None = None,
-    dry_run: str = "not-run",
+    dry_run: bool | None = None,
+    dry_run_detail: str = "",
     isolation: dict[str, object] | None = None,
 ) -> dict[str, Any]:
-    """Machine-readable pilot readiness: readiness is not qualification."""
+    """Machine-readable pilot readiness: readiness is not qualification.
+
+    The stages are reported separately and never collapsed: a validated
+    configuration is not an available harness, a listed model is not a
+    successful request, a ready pilot is not a verified execution
+    environment, and none of them is an empirical qualification. A failed
+    (or missing) dry run can never produce a ready status.
+    """
     root = repository_root or Path(__file__).resolve().parent.parent
     problems = pilot_capability_problems(
         config,
@@ -1033,6 +1059,7 @@ def pilot_readiness(
         opencode_available=opencode_available,
     )
     isolation = isolation if isolation is not None else _isolation_evidence()
+    isolation_verified = isolation.get("used") is True and isolation.get("validated") is True
     pinned = _version_token(config.harness_version)
     observed = _version_token(harness_version)
     if not opencode_available:
@@ -1044,15 +1071,16 @@ def pilot_readiness(
     if available_models is None:
         model_state = "unknown"
     elif config.model in available_models:
-        model_state = "available"
+        model_state = "listed"
     else:
         model_state = "unavailable"
+    dry_state = "passed" if dry_run is True else ("failed" if dry_run is False else "not-run")
 
     blockers: list[dict[str, Any]] = [
         {"id": "capability", "external": False, "detail": problem} for problem in problems
     ]
-    blockers.extend(
-        [
+    if not isolation_verified:
+        blockers.append(
             {
                 "id": "isolation_unvalidated",
                 "external": True,
@@ -1061,44 +1089,74 @@ def pilot_readiness(
                     + " is available but not validated for live model runs; "
                     + str(isolation.get("basis"))
                 ),
-            },
-            {
-                "id": "live_evaluation_not_authorized",
-                "external": True,
-                "detail": "requires explicit operator authorization: ASEP_LIVE_EVAL=1",
-            },
-            {
-                "id": "token_semantics_unverified",
-                "external": True,
-                "detail": (
-                    f"subset semantics for {TOKEN_SEMANTICS_DOC['version']} must be exercised "
-                    "by representative live provider events"
-                ),
-            },
-            {
-                "id": "usage_accounting_unverified",
-                "external": True,
-                "detail": "complete provider usage is only known after authorized live runs",
-            },
-            {
-                "id": "pilot_scale_sample",
-                "external": False,
-                "detail": (
-                    f"{config.trials} trials x {len(config.tasks)} tasks is a pilot, not a "
-                    "qualification of every supported workload"
-                ),
-            },
-            {
-                "id": "native_arm_host_exposure",
-                "external": True,
-                "detail": (
-                    "the host interpreter/CLI may have ASEP installed for both arms; the "
-                    "treatment is the installed harness plugin plus the prompt note. Hiding "
-                    "package availability would need a validated isolated environment."
-                ),
-            },
-        ]
+            }
+        )
+    blockers.append(
+        {
+            "id": "live_evaluation_not_authorized",
+            "external": True,
+            "detail": "requires explicit operator authorization: ASEP_LIVE_EVAL=1",
+        }
     )
+    if dry_run is False:
+        blockers.append(
+            {
+                "id": "dry_run_failed",
+                "external": False,
+                "detail": dry_run_detail or "the offline pilot validation failed",
+            }
+        )
+    elif dry_run is None:
+        blockers.append(
+            {
+                "id": "dry_run_not_run",
+                "external": False,
+                "detail": "the offline pilot validation has not been run",
+            }
+        )
+
+    qualification_gaps: list[dict[str, Any]] = [
+        {
+            "id": "token_semantics_unverified",
+            "external": True,
+            "detail": (
+                f"subset semantics for {TOKEN_SEMANTICS_DOC['version']} must be exercised "
+                "by representative live provider events; cache-write accounting is unverified"
+            ),
+        },
+        {
+            "id": "usage_accounting_unverified",
+            "external": True,
+            "detail": "complete provider usage is only known after authorized live runs",
+        },
+        {
+            "id": "pilot_scale_sample",
+            "external": False,
+            "detail": (
+                f"{config.trials} trials x {len(config.tasks)} tasks is a pilot, not a "
+                "qualification of every supported workload"
+            ),
+        },
+        {
+            "id": "native_arm_host_exposure",
+            "external": True,
+            "detail": (
+                "the host interpreter/CLI may have ASEP installed for both arms; the "
+                "treatment is the installed harness plugin plus the prompt note. Hiding "
+                "package availability would need a validated isolated environment."
+            ),
+        },
+    ]
+
+    environment_blocked = bool(problems) or not isolation_verified
+    if environment_blocked:
+        pilot_state = "BLOCKED_BY_ENVIRONMENT"
+    elif dry_run is not True:
+        pilot_state = "BLOCKED_BY_MEASUREMENT"
+    else:
+        pilot_state = "READY_FOR_AUTHORIZED_PILOT"
+    ready = pilot_state == "READY_FOR_AUTHORIZED_PILOT"
+
     return {
         "kind": "asep-pilot-readiness",
         "repository": _repository_fingerprint(root),
@@ -1119,8 +1177,34 @@ def pilot_readiness(
                 "required": config.model,
                 "state": model_state,
                 "substitution_allowed": False,
+                # A listing is not a successful request; only an authorized
+                # live run can establish that.
+                "request_verified": False,
             },
         },
+        "stages": {
+            "configuration": {
+                "state": "validated",
+                "detail": f"pilot configuration parsed and validated ({config.path})",
+            },
+            "harness": {"state": harness_state, "observed": harness_version or None},
+            "model": {
+                "state": model_state,
+                "request_verified": False,
+                "substitution_allowed": False,
+            },
+            "execution_environment": {
+                "state": "verified" if isolation_verified else "unverified",
+                "isolation": isolation,
+            },
+            "dry_run": {"state": dry_state, "detail": dry_run_detail},
+            "authorized_pilot": {
+                "state": "ready" if ready else "blocked",
+                "pilot_state": pilot_state,
+            },
+            "empirical_qualification": {"state": "not-qualified", "ac14": "EXPERIMENTAL"},
+        },
+        "pilot_state": pilot_state,
         "limits": pilot_limits(config),
         "verified": [
             f"pilot configuration parsed and validated ({config.path})",
@@ -1130,15 +1214,21 @@ def pilot_readiness(
             ),
         ]
         + (["harness version matches the pin"] if harness_state == "verified" else [])
-        + (["model is listed by the harness"] if model_state == "available" else []),
+        + (
+            ["model is listed by the harness (request success unverified)"]
+            if model_state == "listed"
+            else []
+        )
+        + (["offline dry run passed"] if dry_run is True else []),
         "blockers": blockers,
+        "qualification_gaps": qualification_gaps,
         "execution": {
             "dry_run": config.commands.get("dry_run", ""),
             "live": config.commands.get("live", ""),
             "authorization": "ASEP_LIVE_EVAL=1",
         },
-        "offline_dry_run": dry_run,
-        "readiness": "blocked" if problems else "ready-not-authorized",
+        "offline_dry_run": dry_run_detail or dry_state,
+        "readiness": "ready-not-authorized" if ready else "blocked",
         "qualification": {
             "ac14": "EXPERIMENTAL",
             "note": (
@@ -1368,6 +1458,7 @@ def _isolation_evidence() -> dict[str, object]:
         # Availability is not validation: no live run was authorized or
         # measured under this facility, so it is not used or claimed.
         "used": False,
+        "validated": False,
         "basis": (
             "a subprocess with a temp dir and timeout shares the user account, "
             "filesystem and network; that is not a sandbox"
@@ -1467,11 +1558,14 @@ def _record_from_events(
         error=error,
         env_fingerprint=env_fingerprint,
         fixture_hash=fixture_hash,
-        # A complete-looking event stream is not complete usage: the provider
-        # semantics must also be verified for the recorded events (E04).
+        # A complete-looking event stream is not complete usage, but a subset
+        # that is legitimately zero in this run is not an accounting failure:
+        # only observed contradictions (False) block completion. Whether the
+        # subset semantics were actually verified is a separate report
+        # predicate that requires exercised evidence somewhere in the sample.
         usage_complete=(
             usage_state == "measured"
-            and token_semantics_verified is True
+            and token_semantics_verified is not False
             and agg.missing == 0
             and counted > 0
         ),
@@ -1607,7 +1701,7 @@ def run_live(
                 oracle_intact=not modified,
                 optimization_evidence=evidence,
                 stream_complete=False,
-                token_semantics_verified=semantics.verified,
+                token_semantics_verified=token_semantics_state(semantics),
                 arm_config=arm_config,
                 arm_config_verified=arm_config_verified,
                 instrumentation_s=instrumentation_s,
@@ -1647,7 +1741,7 @@ def run_live(
             oracle_intact=oracle_intact,
             optimization_evidence=evidence,
             stream_complete=parsed.complete,
-            token_semantics_verified=semantics.verified,
+            token_semantics_verified=token_semantics_state(semantics),
             arm_config=arm_config,
             arm_config_verified=arm_config_verified,
             instrumentation_s=instrumentation_s,
@@ -1696,20 +1790,6 @@ def _blob_digest(ref: object) -> str | None:
     return None
 
 
-def _context_contains(workspace: Path, query: str, expected: tuple[str, ...]) -> bool:
-    """Independent fixture expectation: the required file (and symbol) is real."""
-    try:
-        from asep.application import AsepService
-
-        bundle = AsepService(workspace).build_context(query=query)
-    except Exception:  # noqa: BLE001 - unverifiable context is not a pass
-        return False
-    for item in bundle.items:
-        if item.relpath in expected and (not query or query in item.body):
-            return True
-    return False
-
-
 def _optimization_evidence(
     arm: str, stdout: str, workspace: Path, *, tool_calls: int = 0, task: Task | None = None
 ) -> tuple[tuple[str, str], ...]:
@@ -1721,6 +1801,13 @@ def _optimization_evidence(
     evidence), unknown (no evidence either way). A correct bypass is not a
     failure, a nonempty context bundle is not adequate context, and a retained
     snapshot is not successful recovery (D05/E03).
+
+    Recovery is reported in three separate states: available (the retained
+    original can be read), verified_post_run (the evaluator independently
+    invoked recovery and got the exact original), and invoked (the measured
+    model run itself issued recovery). The evaluator's post-run invocation is
+    never model-driven recovery; without run-correlated telemetry, invoked is
+    UNKNOWN.
     """
     if arm != "asep":
         return ()
@@ -1753,28 +1840,31 @@ def _optimization_evidence(
             items = event.get("items")
             relpaths = tuple(str(p) for p in event.get("relpaths") or ())
             sufficiency = str(event.get("sufficiency") or "")
-            note(
-                "context_sufficiency",
-                "verified" if sufficiency == "sufficient_for_declared_scope" else "unknown",
-            )
             expected = task.context_expects if task is not None else ()
             invoked = isinstance(items, int) and items > 0
             if not invoked:
                 note("context_compilation", "unknown")
                 note("context_delivery", "unknown")
-            elif not expected:
-                # Nonempty is not adequate: without an independent expectation
-                # delivery cannot be judged.
+                note("context_sufficiency", "unknown")
+            elif not expected or not relpaths:
+                # Nonempty is not adequate, and without an independent
+                # expectation or a recorded delivery surface there is nothing
+                # to check. Rebuilding the bundle after the run cannot prove
+                # what was delivered during it.
                 note("context_compilation", "unknown")
                 note("context_delivery", "unknown")
-            elif all(rel in relpaths for rel in expected) and _context_contains(
-                workspace, task.context_query if task else "", expected
-            ):
-                note("context_compilation", "verified")
+                note("context_sufficiency", "unknown")
+            elif all(rel in relpaths for rel in expected):
                 note("context_delivery", "verified")
+                note("context_compilation", "verified")
+                note(
+                    "context_sufficiency",
+                    "verified" if sufficiency == "sufficient_for_declared_scope" else "unknown",
+                )
             else:
-                note("context_compilation", "failure")
                 note("context_delivery", "failure")
+                note("context_compilation", "failure")
+                note("context_sufficiency", "unknown")
         elif mechanism == "tool_output_reduction":
             action = str(event.get("action") or "")
             diagnostics = " ".join(str(d) for d in event.get("diagnostics") or ())
@@ -1794,8 +1884,8 @@ def _optimization_evidence(
                 else:
                     note("original_retained", "failure")
                 if recover_ref:
+                    note("recovery_available", "verified" if blob is not None else "failure")
                     recovered = _recover_exact(workspace, str(recover_ref))
-                    note("recovery_invoked", "verified")
                     if (
                         recovered is not None
                         and blob is not None
@@ -1805,11 +1895,17 @@ def _optimization_evidence(
                             or hashlib.sha256(recovered).hexdigest() == original_sha
                         )
                     ):
-                        note("recovery", "verified")
+                        note("recovery_verified_post_run", "verified")
                     else:
-                        note("recovery", "failure")
+                        note("recovery_verified_post_run", "failure")
+                    # The call above is the evaluator's, after the measured
+                    # run. No run-correlated telemetry records a model-issued
+                    # recovery, so actual mechanism usage is UNKNOWN.
+                    note("recovery_invoked", "unknown")
                 else:
-                    note("recovery", "unavailable")
+                    note("recovery_available", "unavailable")
+                    note("recovery_verified_post_run", "unavailable")
+                    note("recovery_invoked", "unavailable")
             elif action == "pass":
                 if "retention failed" in diagnostics:
                     note("tool_output_reduction", "failure")
@@ -1830,8 +1926,23 @@ def _optimization_evidence(
     return tuple(sorted(states.items()))
 
 
-def _optimization_predicate(records: list[RunRecord]) -> bool | None:
-    """Whether the targeted mechanisms were actually exercised where applicable."""
+_TARGET_EVIDENCE = {"recovery": "recovery_invoked"}
+
+
+def _evidence_key(target: str) -> str:
+    """Map a declared target to the evidence that actually proves it."""
+    return _TARGET_EVIDENCE.get(target, target)
+
+
+def _optimization_predicate(
+    records: list[RunRecord], tasks: list[Task] | None = None
+) -> bool | None:
+    """Whether the targeted mechanisms were actually exercised where applicable.
+
+    `tasks` scopes only the *reporting* of pilot evidence; the AC-14 predicate
+    always uses the full declared workload set.
+    """
+    scope = tasks if tasks is not None else TASKS
     asep_runs = [r for r in records if r.arm == "asep" and not r.synthetic]
     if not asep_runs:
         return None
@@ -1839,7 +1950,7 @@ def _optimization_predicate(records: list[RunRecord]) -> bool | None:
     if any(state == "failure" for _mechanism, state in all_states):
         return False
     task_by_id = {t.task_id: t for t in TASKS}
-    for task in TASKS:
+    for task in scope:
         runs = [r for r in asep_runs if r.task_id == task.task_id]
         if not runs:
             return None
@@ -1851,11 +1962,16 @@ def _optimization_predicate(records: list[RunRecord]) -> bool | None:
                 return None
             continue
         for target in task.optimization_targets:
-            if not any(dict(r.optimization_evidence).get(target) == "verified" for r in runs):
+            if not any(
+                dict(r.optimization_evidence).get(_evidence_key(target)) == "verified" for r in runs
+            ):
                 return None
     covered = {m for m, s in all_states if s == "verified"}
     required = {
-        target for task in TASKS if not task.expect_bypass for target in task.optimization_targets
+        _evidence_key(target)
+        for task in scope
+        if not task.expect_bypass
+        for target in task.optimization_targets
     }
     if not required <= covered:
         return None
@@ -1864,7 +1980,10 @@ def _optimization_predicate(records: list[RunRecord]) -> bool | None:
         if task is None or task.expect_bypass:
             continue
         evidence = dict(run.optimization_evidence)
-        if any(evidence.get(target) != "verified" for target in task.optimization_targets):
+        if any(
+            evidence.get(_evidence_key(target)) != "verified"
+            for target in task.optimization_targets
+        ):
             return None  # unavailable/unknown/bypass on an applicable run blocks
     return True
 
@@ -2052,7 +2171,9 @@ def build_report(
     semantics_flags = [r.token_semantics_verified for r in records if not r.synthetic]
     if any(flag is False for flag in semantics_flags):
         token_semantics: bool | None = False
-    elif semantics_flags and all(flag is True for flag in semantics_flags):
+    elif any(flag is True for flag in semantics_flags):
+        # Verified by at least one run; other runs may not have exercised a
+        # subset (zero cache/reasoning is valid), but none contradicted it.
         token_semantics = True
     else:
         token_semantics = None
@@ -2228,6 +2349,11 @@ def build_report(
         blockers.append("synthetic_data")
     if small_n:
         blockers.append("pilot_scale_sample")
+    pilot_scope = pilot is not None and pilot.scope == "pilot"
+    if pilot_scope:
+        # A pilot is a small sample by construction: it can report pilot
+        # evidence, but it can never be an AC-14 qualification.
+        blockers.append("pilot_scope_not_qualification")
     hard_predicates: dict[str, bool | None] = {
         "integrity": integrity,
         "correctness_aggregate": correctness,
@@ -2339,10 +2465,16 @@ def build_report(
                     "arm_order": "seeded balanced per (task, trial)",
                 },
                 "mechanism_evidence": {
+                    "scope": "pilot" if pilot_scope else "full",
                     "generalizes_to_architecture": False,
                     "note": (
                         "per-mechanism states describe that mechanism only; they are "
                         "not an architecture-wide ablation"
+                        + (
+                            ", and pilot workload evidence is not an AC-14 qualification"
+                            if pilot_scope
+                            else ""
+                        )
                     ),
                     "per_task": {
                         task.task_id: {
@@ -2368,12 +2500,15 @@ def build_report(
             "isolation": _isolation_evidence(),
         },
         "token_semantics": {
-            **OPENCODE_TOKEN_SEMANTICS,
+            "parser_assumptions": OPENCODE_TOKEN_SEMANTICS,
             "harness_version": harness_version,
             "documented_version": TOKEN_SEMANTICS_DOC["version"],
             "source": TOKEN_SEMANTICS_DOC["source"],
             "validated_subsets": TOKEN_SEMANTICS_DOC["validated_subsets"],
             "unvalidated_claims": TOKEN_SEMANTICS_DOC["unvalidated_claims"],
+            # cache.write is part of the input total by assumption but is not
+            # carried in UsageEvent: it is never claimed as verified.
+            "cache_write_accounting": "unverified",
             "verified_against_harness": (
                 harness_version
                 if token_semantics is True
@@ -2384,9 +2519,11 @@ def build_report(
             "verification": _tri(token_semantics),
             "note": (
                 "opencode --format json step_finish part.tokens; input/output are "
-                "totals that include their recorded subsets. Subset relationships "
-                "count as validated only from versioned observed events (D04/E04); "
-                "otherwise totals stay unverified."
+                "totals that include their recorded subsets. Zero cached or "
+                "reasoning tokens are valid measured usage; a subset relationship "
+                "counts as validated only once it has actually been exercised by "
+                "versioned observed events (D04/E04). Cache-write accounting is "
+                "not carried in UsageEvent and stays unverified."
             ),
         },
         "schedule": {
@@ -2415,6 +2552,23 @@ def build_report(
                 "configuration": pilot.summary(),
                 "limits": pilot_limits(pilot),
                 "authorized": False,
+            }
+            if pilot is not None
+            else None
+        ),
+        "pilot_evidence": (
+            {
+                "scope": "pilot",
+                "tasks": pilot_tasks,
+                "optimization_exercised": _tri(
+                    _optimization_predicate(
+                        records, [t for t in TASKS if t.task_id in set(pilot.tasks)]
+                    )
+                ),
+                "note": (
+                    "pilot workload evidence only: reported separately and never an "
+                    "AC-14 qualification"
+                ),
             }
             if pilot is not None
             else None
@@ -2599,6 +2753,7 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         available = _available_models()
         selected = [t for t in TASKS if t.task_id in set(pilot.tasks)]
+        dry_ok: bool | None = None
         dry_state = "not-run"
         try:
             dry_records = _dry_run_records(seed=pilot.seed, tasks=selected, trials=pilot.trials)
@@ -2611,15 +2766,18 @@ def main(argv: list[str] | None = None) -> int:
                 seed=pilot.seed,
                 pilot=pilot,
             )
+            dry_ok = True
             dry_state = f"pass (ac14={dry_report['ac14']})"
         except Exception as exc:  # noqa: BLE001 - a failed validation is reported, not hidden
+            dry_ok = False
             dry_state = f"fail: {exc}"
         report = pilot_readiness(
             pilot,
             harness_version=version,
             available_models=available,
             opencode_available=version != "opencode unavailable",
-            dry_run=dry_state,
+            dry_run=dry_ok,
+            dry_run_detail=dry_state,
         )
         _emit(report, args.out)
         return 0

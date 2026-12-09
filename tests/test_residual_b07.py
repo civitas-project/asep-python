@@ -50,8 +50,10 @@ def test_b07_no_tokens_object_is_unavailable() -> None:
 
 
 def test_b07_cache_and_reasoning_not_double_counted() -> None:
-    # Validated opencode/AI-SDK semantics: cache.read subset of input,
-    # reasoning subset of output, cache.write subset of input.
+    # Assumed opencode/AI-SDK semantics: cache.read is a subset of input and
+    # reasoning a subset of output. cache.write is assumed to be part of input
+    # but is not carried in UsageEvent, so it stays unverified. No subset is
+    # added to the totals.
     stdout = _step(
         {
             "input": 1000,
@@ -94,7 +96,9 @@ def _record(
     elif task.expect_bypass:
         optimization_evidence = (("tool_output_reduction", "bypass_intentional"),)
     else:
-        optimization_evidence = tuple((target, "verified") for target in task.optimization_targets)
+        optimization_evidence = tuple(
+            (ev._evidence_key(target), "verified") for target in task.optimization_targets
+        )
     return ev.RunRecord(
         task_id=task_id,
         arm=arm,

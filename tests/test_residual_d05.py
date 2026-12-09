@@ -40,7 +40,9 @@ def record(
         elif task.expect_bypass:
             evidence = (("tool_output_reduction", "bypass_intentional"),)
         else:
-            evidence = tuple((target, "verified") for target in task.optimization_targets)
+            evidence = tuple(
+                (ev._evidence_key(target), "verified") for target in task.optimization_targets
+            )
     return ev.RunRecord(
         task_id=task_id,
         arm=arm,
@@ -157,7 +159,8 @@ def test_d05_transformation_and_recovery_are_verified(tmp_path: Path) -> None:
     evidence = dict(ev._optimization_evidence("asep", "", tmp_path, tool_calls=1))
     assert evidence["tool_output_reduction"] == "verified"
     assert evidence["original_retained"] == "verified"
-    assert evidence["recovery"] == "verified"
+    assert evidence["recovery_verified_post_run"] == "verified"
+    assert evidence["recovery_invoked"] == "unknown"
 
 
 def test_d05_context_compilation_is_its_own_mechanism(tmp_path: Path) -> None:

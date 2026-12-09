@@ -228,22 +228,37 @@ def test_e01_dry_run_validates_the_actual_pilot_schedule(tmp_path: Path) -> None
 
 def test_e01_readiness_report_is_machine_readable() -> None:
     cfg = ev.load_pilot_config(PILOT)
+    blocked = ev.pilot_readiness(
+        cfg,
+        harness_version="opencode v2.4.5",
+        available_models=[cfg.model],
+        opencode_available=True,
+        dry_run=True,
+    )
+    # A validated config and a passed dry run are not a verified execution
+    # environment: no isolation has been approved for live runs.
+    assert blocked["readiness"] == "blocked"
+    assert blocked["pilot_state"] == "BLOCKED_BY_ENVIRONMENT"
+    assert blocked["stages"]["execution_environment"]["state"] == "unverified"
+
     report = ev.pilot_readiness(
         cfg,
         harness_version="opencode v2.4.5",
         available_models=[cfg.model],
         opencode_available=True,
-        dry_run="pass",
+        dry_run=True,
+        isolation=_verified_isolation(),
     )
     assert report["kind"] == "asep-pilot-readiness"
     assert report["readiness"] == "ready-not-authorized"
     assert report["qualification"]["ac14"] == "EXPERIMENTAL"
     assert report["capabilities"]["harness"]["state"] == "verified"
-    assert report["capabilities"]["model"]["state"] == "available"
+    assert report["capabilities"]["model"]["state"] == "listed"
     assert report["capabilities"]["model"]["substitution_allowed"] is False
     assert len(report["schedule"]["planned_pairs"]) == len(cfg.planned_pairs())
     blocker_ids = {blocker["id"] for blocker in report["blockers"]}
-    assert {"isolation_unvalidated", "live_evaluation_not_authorized"} <= blocker_ids
+    assert "live_evaluation_not_authorized" in blocker_ids
+    assert "isolation_unvalidated" not in blocker_ids
     assert report["execution"]["authorization"] == "ASEP_LIVE_EVAL=1"
     assert report["repository"]["fingerprint"]
 
@@ -404,14 +419,18 @@ def test_e03_recovery_is_verified_by_exact_recovery_not_snapshot_existence(
     evidence = dict(ev._optimization_evidence("asep", "", root, tool_calls=1))
     assert evidence["tool_output_reduction"] == "verified"
     assert evidence["original_retained"] == "verified"
-    assert evidence["recovery"] == "verified"
+    assert evidence["recovery_available"] == "verified"
+    assert evidence["recovery_verified_post_run"] == "verified"
+    # The evaluator invoked recovery; the measured run did not.
+    assert evidence["recovery_invoked"] == "unknown"
 
     # The blob still exists, but it is not the claimed original: existence is
     # not retention or recovery evidence.
     store.record_usage({**event, "original_sha256": "0" * 64})
     evidence = dict(ev._optimization_evidence("asep", "", root, tool_calls=1))
     assert evidence["original_retained"] == "failure"
-    assert evidence["recovery"] == "failure"
+    assert evidence["recovery_verified_post_run"] == "failure"
+    assert evidence["recovery_invoked"] == "unknown"
 
 
 def test_e03_recovery_is_actually_invoked(tmp_path: Path, monkeypatch) -> None:  # type: ignore[no-untyped-def]
@@ -466,6 +485,220 @@ def test_e03_instrumentation_overhead_is_accounted_separately() -> None:
     assert result.instrumentation_s == 0.25
     report = ev.build_report([result], model="m", mode="live", harness_version="v2.4.5")
     assert report["instrumentation"]["total_s"] == pytest.approx(0.25)
+
+
+# -- Preflight: readiness, attribution and prerequisite states ----------------
+
+
+def _verified_isolation() -> dict[str, object]:
+    return {
+        "facility": "approved-sandbox",
+        "binary": "/usr/bin/approved",
+        "available": True,
+        "version": "1.0",
+        "used": True,
+        "validated": True,
+        "basis": "approved for live model runs",
+    }
+
+
+def test_preflight_failed_dry_run_cannot_be_ready() -> None:
+    cfg = ev.load_pilot_config(PILOT)
+    report = ev.pilot_readiness(
+        cfg,
+        harness_version="opencode v2.4.5",
+        available_models=[cfg.model],
+        opencode_available=True,
+        dry_run=False,
+        dry_run_detail="fail: synthetic failure",
+        isolation=_verified_isolation(),
+    )
+    assert report["readiness"] == "blocked"
+    assert report["pilot_state"] == "BLOCKED_BY_MEASUREMENT"
+    assert report["stages"]["dry_run"]["state"] == "failed"
+    assert any(blocker["id"] == "dry_run_failed" for blocker in report["blockers"])
+
+
+def test_preflight_ready_requires_verified_environment_and_dry_run() -> None:
+    cfg = ev.load_pilot_config(PILOT)
+    unisolated = ev.pilot_readiness(
+        cfg,
+        harness_version="opencode v2.4.5",
+        available_models=[cfg.model],
+        opencode_available=True,
+        dry_run=True,
+        isolation={"available": True, "used": False, "validated": False},
+    )
+    assert unisolated["readiness"] == "blocked"
+    assert unisolated["pilot_state"] == "BLOCKED_BY_ENVIRONMENT"
+    assert unisolated["stages"]["execution_environment"]["state"] == "unverified"
+
+    ready = ev.pilot_readiness(
+        cfg,
+        harness_version="opencode v2.4.5",
+        available_models=[cfg.model],
+        opencode_available=True,
+        dry_run=True,
+        isolation=_verified_isolation(),
+    )
+    assert ready["readiness"] == "ready-not-authorized"
+    assert ready["pilot_state"] == "READY_FOR_AUTHORIZED_PILOT"
+    # Readiness is still not qualification.
+    assert ready["stages"]["empirical_qualification"]["state"] == "not-qualified"
+    assert ready["qualification"]["ac14"] == "EXPERIMENTAL"
+
+
+def test_preflight_model_listing_is_not_request_verification() -> None:
+    cfg = ev.load_pilot_config(PILOT)
+    report = ev.pilot_readiness(
+        cfg,
+        harness_version="opencode v2.4.5",
+        available_models=[cfg.model],
+        opencode_available=True,
+        dry_run=True,
+        isolation=_verified_isolation(),
+    )
+    model = report["capabilities"]["model"]
+    assert model["state"] == "listed"
+    assert model["request_verified"] is False
+
+
+def test_preflight_cache_write_accounting_is_not_claimed_verified() -> None:
+    report = ev.build_report([], model="m", mode="live", harness_version="v2.4.5")
+    semantics = report["token_semantics"]
+    assert semantics["cache_write_accounting"] == "unverified"
+    assert "cache.write" in semantics["unvalidated_claims"]
+
+
+def test_preflight_zero_cache_and_reasoning_are_valid_measured_usage() -> None:
+    event = ev.UsageEvent(
+        provider="opencode",
+        request_id="r",
+        attempt_id="a",
+        input_tokens=10,
+        output_tokens=2,
+        cached_input_tokens=0,
+        reasoning_tokens=0,
+    )
+    task = ev.TASKS[0]
+    result = ev._record_from_events(
+        task,
+        "native",
+        0,
+        events=[event],
+        tool_calls=1,
+        correct=True,
+        wall_s=1.0,
+        error="",
+        env_fingerprint="fp",
+        fixture_hash="fx",
+        order_index=0,
+        token_semantics_verified=None,
+    )
+    # Zero cached/reasoning tokens are valid measured usage and not an
+    # accounting failure; they only leave the subset semantics unexercised.
+    assert result.usage_state == "measured"
+    assert result.total_tokens == 12
+    assert result.usage_complete is True
+    evidence = ev.validate_token_semantics([event], str(ev.TOKEN_SEMANTICS_DOC["version"]))
+    assert evidence.violations == ()
+    assert evidence.verified is False
+    assert any("cache.read" in reason for reason in evidence.reasons)
+    assert any("reasoning" in reason for reason in evidence.reasons)
+    report = ev.build_report(
+        [result],
+        model="m",
+        mode="live",
+        harness_version=str(ev.TOKEN_SEMANTICS_DOC["version"]),
+    )
+    # A zero-valued subset never becomes "verified" by assumption.
+    assert report["overall"]["predicates"]["token_semantics"] == "unknown"
+
+
+def test_preflight_token_semantics_is_validated_across_the_sample() -> None:
+    task_id = ev.TASKS[0].task_id
+    version = str(ev.TOKEN_SEMANTICS_DOC["version"])
+    mixed = [
+        record(task_id, "native", 0, token_semantics_verified=True),
+        record(task_id, "asep", 0, token_semantics_verified=None),
+    ]
+    # One run exercised the subsets; a zero-subset run is not required to
+    # repeat it, and it does not invalidate the verified relationship.
+    report = ev.build_report(mixed, model="m", mode="live", harness_version=version)
+    assert report["overall"]["predicates"]["token_semantics"] == "ok"
+
+    contradicted = [
+        record(task_id, "native", 0, token_semantics_verified=True),
+        record(task_id, "asep", 0, token_semantics_verified=False),
+    ]
+    report = ev.build_report(contradicted, model="m", mode="live", harness_version=version)
+    assert report["overall"]["predicates"]["token_semantics"] == "violated"
+
+
+def test_preflight_post_run_recovery_is_not_model_driven(tmp_path: Path, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    root = tmp_path / "ws"
+    root.mkdir()
+    store = WorkspaceStore(root)
+    store.ensure_schema()
+    original = b"original tool output\n"
+    digest = store.put_blob(
+        original, ref_id="tool-output", relpath="<tool-output>", expires_at=ev.time.time() + 3600
+    )
+    store.record_usage(
+        {
+            "kind": "optimization",
+            "mechanism": "tool_output_reduction",
+            "action": "transform",
+            "format": "pytest",
+            "diagnostics": [],
+            "recover_ref": f"blob:{digest}",
+            "original_sha256": hashlib.sha256(original).hexdigest(),
+        }
+    )
+    monkeypatch.setattr(ev, "_recover_exact", lambda workspace, ref: original)
+    evidence = dict(ev._optimization_evidence("asep", "", root, tool_calls=1))
+    # The evaluator can verify that recovery *would* work, but no run-correlated
+    # telemetry shows the model invoked it: that stays UNKNOWN.
+    assert evidence.get("recovery_invoked") == "unknown"
+    assert evidence.get("recovery_verified_post_run") == "verified"
+    assert evidence.get("recovery_available") == "verified"
+
+
+def test_preflight_context_delivery_is_in_run_telemetry_not_rebuild(tmp_path: Path) -> None:
+    root = _indexed_workspace(tmp_path)
+    store = WorkspaceStore(root)
+    store.ensure_schema()
+    store.record_usage(
+        {
+            "kind": "optimization",
+            "mechanism": "context_compilation",
+            "items": 1,
+            "sufficiency": "sufficient_for_declared_scope",
+            "relpaths": ["pkg/pricing.py"],
+        }
+    )
+    # After the run the workspace no longer reproduces the delivered bundle
+    # (the model may edit or delete files). The in-run decision is the
+    # delivery evidence; a post-run rebuild must not override it either way.
+    (root / "pkg" / "pricing.py").unlink()
+    evidence = dict(ev._optimization_evidence("asep", "", root, tool_calls=0, task=_context_task()))
+    assert evidence.get("context_delivery") == "verified"
+    assert evidence.get("context_compilation") == "verified"
+
+
+def test_preflight_pilot_scope_is_never_a_qualification() -> None:
+    cfg = ev.load_pilot_config(PILOT)
+    report = ev.build_report([], model="m", mode="live", harness_version="v", pilot=cfg)
+    assert report["ac14"] == "EXPERIMENTAL"
+    assert "pilot_scope_not_qualification" in report["ac14_blockers"]
+
+
+def test_preflight_mechanism_evidence_is_labelled_pilot_scope() -> None:
+    cfg = ev.load_pilot_config(PILOT)
+    report = ev.build_report([], model="m", mode="live", harness_version="v", pilot=cfg)
+    mechanism = report["design"]["experiments"]["mechanism_evidence"]
+    assert mechanism["scope"] == "pilot"
+    assert "not" in mechanism["note"].lower()
 
 
 # -- E04: trustworthy measurement and execution -------------------------------
@@ -549,10 +782,12 @@ def test_e04_usage_states_are_preserved_distinctly() -> None:
 
     unverified = build([_measured_event()], token_semantics_verified=None)
     assert unverified.usage_state == "measured"
-    assert unverified.usage_complete is False
+    # Not verified is not contradicted: unexercised subsets do not make the
+    # accounting incomplete (the report predicate stays unknown).
+    assert unverified.usage_complete is True
 
 
-def test_e04_valid_stream_alone_does_not_complete_usage() -> None:
+def test_e04_valid_stream_alone_does_not_verify_semantics() -> None:
     line = json.dumps(
         {
             "type": "step_finish",
@@ -579,7 +814,12 @@ def test_e04_valid_stream_alone_does_not_complete_usage() -> None:
         token_semantics_verified=None,
     )
     assert result.usage_state == "measured"
-    assert result.usage_complete is False
+    assert result.usage_complete is True
+    report = ev.build_report(
+        [result], model="m", mode="live", harness_version=str(ev.TOKEN_SEMANTICS_DOC["version"])
+    )
+    # A syntactically valid stream alone never verifies the subset semantics.
+    assert report["overall"]["predicates"]["token_semantics"] == "unknown"
 
 
 def test_e04_configuration_equivalence_needs_observed_evidence() -> None:
