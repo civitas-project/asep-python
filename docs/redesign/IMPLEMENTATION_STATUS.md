@@ -317,3 +317,36 @@ blockers `isolation_unvalidated`, `live_evaluation_not_authorized`;
 qualification gaps `token_semantics_unverified`,
 `usage_accounting_unverified`, `pilot_scale_sample`,
 `native_arm_host_exposure`.
+
+## Execution isolation integration (2026-12-09, baseline `399c3bb`)
+
+Operator approved bubblewrap (`bwrap 0.13.1`) and selected
+`opencode/subq-savant-1.4-free` as the pilot model. The evaluation runner now
+executes every live harness invocation inside a bubblewrap sandbox and refuses
+to execute without it.
+
+Harmless offline probes run through the *same* invocation as live runs and
+validate the actual guarantees: host home and host `/tmp` hidden (the
+authoritative oracle fixtures live outside the sandbox), host mounts
+read-only, workspace writable, environment allowlisted (no host credentials
+inherited; `ASEP_EVAL_PASSTHROUGH_ENV` is the explicit operator exception), pid
+namespace isolated, and the pinned harness executes. `used`/`validated` are
+derived from those probes, never hardcoded; readiness fails closed when
+bubblewrap is unavailable.
+
+Network egress remains **shared**: bubblewrap alone cannot filter it and no
+egress proxy is approved. This is recorded as a limitation, not claimed as
+isolation.
+
+- 10 focused tests in `tests/test_sandbox_isolation.py`; the first run was
+  **9 RED / 1 passed** (the fail-closed no-bubblewrap case already held).
+- Model pin changed to `opencode/subq-savant-1.4-free` (listed by the
+  harness; successful request still unverified, substitution still refused).
+- Gates: locked sync 0; ruff check 0; format 0 (73 files); mypy strict 0
+  (16 files); **438 passed**, branch coverage 79%; `pip-audit` 0; `uv build` 0.
+- Readiness report: `pilot_state=READY_FOR_AUTHORIZED_PILOT`,
+  `readiness=ready-not-authorized`; stages configuration validated, harness
+  verified, model listed, execution environment verified, dry run passed,
+  authorized pilot ready, empirical qualification not-qualified; only
+  blocker `live_evaluation_not_authorized`.
+- AC-14 remains **EXPERIMENTAL**.

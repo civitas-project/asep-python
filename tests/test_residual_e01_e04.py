@@ -87,7 +87,7 @@ def test_e01_pilot_config_is_authoritative_and_scheduled() -> None:
     cfg = ev.load_pilot_config(PILOT)
     assert cfg.harness == "opencode"
     assert cfg.harness_version == "v2.4.5"
-    assert cfg.model == "opencode/tinsel-alpha-free"
+    assert cfg.model == "opencode/subq-savant-1.4-free"
     assert cfg.trials == 3
     assert cfg.seed == 20261208
     assert set(cfg.tasks) == {
@@ -147,7 +147,7 @@ def test_e01_unavailable_model_is_rejected_without_substitution() -> None:
     problems = ev.pilot_capability_problems(
         cfg, harness_version="v2.4.5", available_models=["other/model"], opencode_available=True
     )
-    assert any("tinsel-alpha-free" in problem for problem in problems)
+    assert any(cfg.model in problem for problem in problems)
     assert any("substitution" in problem for problem in problems)
 
 
@@ -235,9 +235,10 @@ def test_e01_readiness_report_is_machine_readable() -> None:
         available_models=[cfg.model],
         opencode_available=True,
         dry_run=True,
+        isolation={"available": True, "used": False, "validated": False},
     )
     # A validated config and a passed dry run are not a verified execution
-    # environment: no isolation has been approved for live runs.
+    # environment: unvalidated isolation stays blocked.
     assert blocked["readiness"] == "blocked"
     assert blocked["pilot_state"] == "BLOCKED_BY_ENVIRONMENT"
     assert blocked["stages"]["execution_environment"]["state"] == "unverified"
@@ -845,12 +846,16 @@ def test_e04_configuration_equivalence_needs_observed_evidence() -> None:
     assert "configuration_mismatch" in report["ac14_blockers"]
 
 
-def test_e04_isolation_stays_unknown_with_exact_blocker() -> None:
+def test_e04_isolation_evidence_is_reported_from_the_environment() -> None:
     report = ev.build_report([], model="m", mode="live", harness_version="v")
+    isolation = report["runtime"]["isolation"]
+    assert isolation["available"] == (ev.shutil.which("bwrap") is not None)
+    assert isolation["used"] == isolation["available"]
+    assert "validated" in isolation
+    assert "network" in isolation
     details = {entry["predicate"]: entry for entry in report["blocker_details"]}
     assert details["security"]["state"] == "unknown"
     assert "sandbox" in details["security"]["reason"].lower()
-    assert report["runtime"]["isolation"]["used"] is False
     assert report["ac14"] == "EXPERIMENTAL"
 
 

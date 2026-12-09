@@ -24,6 +24,7 @@ import os
 import platform
 import random
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -33,6 +34,7 @@ import tomllib
 import zlib
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -1543,8 +1545,250 @@ def _env_fingerprint(model: str, harness_version: str, seed: int) -> str:
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
-def _isolation_evidence() -> dict[str, object]:
-    """Actual runtime capability, never a claim that a temp dir is isolation."""
+# ---------------------------------------------------------------------------
+# Execution isolation (bubblewrap): actual guarantees, never assumptions
+# ---------------------------------------------------------------------------
+
+SANDBOX_ENV_PASSTHROUGH = "ASEP_EVAL_PASSTHROUGH_ENV"
+SANDBOX_PATH = "/usr/local/bin:/usr/bin:/bin"
+_SYSTEM_BIND_PATHS = (
+    "/usr",
+    "/etc",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib32",
+    "/lib64",
+    "/libx32",
+    "/opt",
+)
+
+
+@dataclass(frozen=True)
+class SandboxProbe:
+    """One harmless offline check of the sandbox's actual guarantees."""
+
+    name: str
+    argv: tuple[str, ...]
+    env: tuple[tuple[str, str], ...] = ()
+
+
+def _sandbox_env(
+    *,
+    home: Path,
+    extra: dict[str, str] | None = None,
+    passthrough: tuple[str, ...] = (),
+) -> dict[str, str]:
+    """A fresh environment: nothing from the host is inherited implicitly.
+
+    Only the fixed runtime variables and the variable names an operator
+    explicitly lists (``ASEP_EVAL_PASSTHROUGH_ENV``) cross the boundary.
+    """
+    env = {
+        "HOME": str(home),
+        "PATH": SANDBOX_PATH,
+        "TERM": os.environ.get("TERM") or "dumb",
+        "LANG": os.environ.get("LANG") or "C.UTF-8",
+        "TMPDIR": "/tmp",
+        "XDG_RUNTIME_DIR": str(home / ".run"),
+    }
+    for name in passthrough:
+        if name in os.environ:
+            env[name] = os.environ[name]
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _passthrough_env() -> tuple[str, ...]:
+    raw = os.environ.get(SANDBOX_ENV_PASSTHROUGH, "")
+    return tuple(name.strip() for name in raw.split(",") if name.strip())
+
+
+def _sandbox_ro_binds() -> list[str]:
+    """System paths the harness needs, read-only; nothing else is exposed."""
+    args: list[str] = []
+    for path in _SYSTEM_BIND_PATHS:
+        if Path(path).exists():
+            args += ["--ro-bind", path, path]
+    exe = shutil.which("opencode")
+    if exe:
+        resolved = str(Path(exe).resolve())
+        args += ["--ro-bind", resolved, resolved]
+    base_prefix = getattr(sys, "base_prefix", "")
+    if base_prefix and Path(base_prefix).exists() and not base_prefix.startswith("/usr"):
+        # The ASEP bridge runs the project interpreter; its stdlib must be visible.
+        args += ["--ro-bind", base_prefix, base_prefix]
+    return args
+
+
+def _sandbox_argv(
+    command: list[str],
+    *,
+    workspace: Path,
+    home: Path,
+    bwrap: str | None = None,
+) -> list[str]:
+    """The bubblewrap invocation used by every live run (fail closed)."""
+    binary = bwrap or shutil.which("bwrap")
+    if not binary:
+        raise RuntimeError("isolation unavailable: bubblewrap is required for live evaluation")
+    exe = shutil.which(command[0]) if command else None
+    if exe:
+        # Execute the bound binary directly: PATH inside is intentionally minimal.
+        command = [str(Path(exe).resolve()), *command[1:]]
+    return [
+        binary,
+        *_sandbox_ro_binds(),
+        "--tmpfs",
+        "/tmp",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+        "--unshare-pid",
+        "--unshare-ipc",
+        "--unshare-uts",
+        "--die-with-parent",
+        "--new-session",
+        "--bind",
+        str(workspace),
+        str(workspace),
+        "--bind",
+        str(home),
+        str(home),
+        "--chdir",
+        str(workspace),
+        *command,
+    ]
+
+
+def _shell_path() -> str:
+    for candidate in ("/bin/sh", "/usr/bin/sh"):
+        if Path(candidate).exists():
+            return candidate
+    return "/bin/sh"
+
+
+def _sandbox_probe_specs(
+    *,
+    workspace: Path,
+    home: Path,
+    hidden_marker: Path,
+    bwrap: str | None = None,
+) -> list[SandboxProbe]:
+    """Offline checks bound to the same sandbox builder as live execution."""
+    binary = bwrap or shutil.which("bwrap")
+    if not binary:
+        return []
+    shell = _shell_path()
+    env = tuple(sorted(_sandbox_env(home=home).items()))
+    canaries = [
+        path
+        for path in (
+            Path.home() / ".ssh",
+            Path.home() / ".aws",
+            Path.home() / ".gnupg",
+            Path.home() / ".kube",
+            Path.home() / ".config" / "opencode" / "opencode.json",
+        )
+        if path.exists()
+    ]
+    home_check = " && ".join(f"test ! -e {shlex.quote(str(p))}" for p in canaries)
+    home_check = home_check or f"test ! -e {shlex.quote(str(Path.home() / '.asep-probe-canary'))}"
+    marker = shlex.quote(str(hidden_marker))
+    workspace_q = shlex.quote(str(workspace))
+    host_pid_ns = shlex.quote(os.readlink("/proc/self/ns/pid"))
+    exe = shutil.which("opencode")
+    harness = str(Path(exe).resolve()) if exe else ""
+    harness_script = (
+        f'test "$({shlex.quote(harness)} --version 2>/dev/null)" = '
+        f"{shlex.quote(_probe_harness_version())} && echo ok"
+        if harness
+        else "echo harness-missing"
+    )
+    scripts = {
+        "host_home_hidden": f"{home_check} && echo ok",
+        "host_tmp_private": f"test ! -e {marker} && echo ok",
+        "host_read_only": ("grep -qE ' /usr [^ ]+ ro(,| )' /proc/mounts && echo ok"),
+        "workspace_writable": f"echo ok > {workspace_q}/probe.txt && cat {workspace_q}/probe.txt",
+        "credentials_allowlisted": (
+            'test -z "$ASEP_SANDBOX_PROBE_SECRET" && test -z "$SSH_AUTH_SOCK" '
+            '&& test -z "$AWS_SECRET_ACCESS_KEY" && echo ok'
+        ),
+        "pid_isolated": f'test "$(readlink /proc/self/ns/pid)" != {host_pid_ns} && echo ok',
+        "harness_runs": harness_script,
+    }
+    return [
+        SandboxProbe(
+            name=name,
+            argv=tuple(
+                _sandbox_argv([shell, "-c", script], workspace=workspace, home=home, bwrap=binary)
+            ),
+            env=env,
+        )
+        for name, script in scripts.items()
+    ]
+
+
+def _run_sandbox_probe(probe: SandboxProbe) -> bool:
+    try:
+        proc = subprocess.run(
+            list(probe.argv),
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+            env=dict(probe.env) if probe.env else None,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return proc.returncode == 0 and proc.stdout.strip() == "ok"
+
+
+def _sandbox_validation(
+    probe_runner: Callable[[SandboxProbe], bool] | None = None,
+) -> dict[str, bool]:
+    """Run the probes in a scratch tree that is hidden from the sandbox."""
+    root = Path(tempfile.mkdtemp(prefix="asep-sandbox-probe-"))
+    sentinel = "ASEP_SANDBOX_PROBE_SECRET"
+    previous = os.environ.get(sentinel)
+    try:
+        workspace = root / "workspace"
+        home = root / "home"
+        workspace.mkdir()
+        home.mkdir()
+        hidden_marker = root / "host-secret"
+        hidden_marker.write_text("host only", encoding="utf-8")
+        specs = _sandbox_probe_specs(workspace=workspace, home=home, hidden_marker=hidden_marker)
+        runner = probe_runner or _run_sandbox_probe
+        os.environ[sentinel] = "must-not-leak"
+        try:
+            return {spec.name: bool(runner(spec)) for spec in specs}
+        finally:
+            if previous is None:
+                os.environ.pop(sentinel, None)
+            else:
+                os.environ[sentinel] = previous
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+@lru_cache(maxsize=1)
+def _cached_sandbox_validation() -> dict[str, bool]:
+    return _sandbox_validation()
+
+
+def _isolation_evidence(
+    probe_runner: Callable[[SandboxProbe], bool] | None = None,
+) -> dict[str, object]:
+    """Actual runtime capability and validated guarantees, never assumptions.
+
+    Availability is not validation: the predicates come from harmless offline
+    probes executed through the same bwrap invocation as live runs. Network
+    egress filtering is not available from bubblewrap alone, so it is
+    recorded as a limitation instead of being silently claimed isolated.
+    """
     bwrap = shutil.which("bwrap")
     version = ""
     if bwrap:
@@ -1554,18 +1798,39 @@ def _isolation_evidence() -> dict[str, object]:
             ).stdout.strip()
         except (OSError, subprocess.TimeoutExpired):
             version = ""
+    if not bwrap:
+        return {
+            "facility": "bubblewrap",
+            "binary": None,
+            "available": False,
+            "version": None,
+            "used": False,
+            "validated": False,
+            "guarantees": {},
+            "network": "unavailable: no isolation facility",
+            "basis": "bubblewrap is required for live evaluation; none is installed",
+        }
+    guarantees = (
+        _cached_sandbox_validation() if probe_runner is None else _sandbox_validation(probe_runner)
+    )
+    validated = bool(guarantees) and all(guarantees.values())
     return {
         "facility": "bubblewrap",
         "binary": bwrap,
-        "available": bool(bwrap),
+        "available": True,
         "version": version or None,
-        # Availability is not validation: no live run was authorized or
-        # measured under this facility, so it is not used or claimed.
-        "used": False,
-        "validated": False,
+        "used": True,
+        "validated": validated,
+        "guarantees": dict(guarantees),
+        "network": (
+            "shared: bubblewrap cannot filter egress without an approved proxy; "
+            "live model requests need provider access"
+        ),
         "basis": (
-            "a subprocess with a temp dir and timeout shares the user account, "
-            "filesystem and network; that is not a sandbox"
+            "offline probes through the live bwrap invocation: host home and /tmp "
+            "hidden, host read-only, workspace writable, env allowlisted, pid "
+            "namespace isolated, harness executes"
+            + ("" if validated else "; at least one probe failed")
         ),
     }
 
@@ -1635,6 +1900,7 @@ def _record_from_events(
     token_semantics_verified: bool | None = None,
     arm_config: str = "",
     arm_config_verified: bool | None = None,
+    isolated: bool | None = None,
     instrumentation_s: float = 0.0,
 ) -> RunRecord:
     agg = aggregate_attempts(events)
@@ -1678,7 +1944,7 @@ def _record_from_events(
         token_semantics_verified=token_semantics_verified,
         arm_config=arm_config,
         arm_config_verified=arm_config_verified,
-        isolated=None,  # subprocess + temp dir + timeout is not a sandbox
+        isolated=isolated,  # True only when the run executed inside the validated sandbox
         oracle_intact=oracle_intact,
         optimization_evidence=optimization_evidence,
         instrumentation_s=round(instrumentation_s, 4),
@@ -1729,6 +1995,7 @@ def run_live(
 ) -> RunRecord:
     tmp = Path(tempfile.mkdtemp(prefix=f"asep-eval-{task.task_id}-{arm}-"))
     oracle_root = Path(tempfile.mkdtemp(prefix=f"asep-oracle-{task.task_id}-{arm}-"))
+    sandbox_home = Path(tempfile.mkdtemp(prefix=f"asep-sandbox-{task.task_id}-{arm}-"))
     run_id = f"{task.task_id}-{arm}-{trial}"
     started = time.time()
     arm_config = "baseline"
@@ -1754,15 +2021,20 @@ def run_live(
             model,
             prompt_for(task, arm),
         ]
-        env = {
-            **os.environ,
-            "ASEP_EVAL_ARM": arm,
-            # Evaluation evidence only; identical for both arms.
-            "ASEP_EVAL_RECORD_DECISIONS": "1",
-        }
+        # Isolation is mandatory for a live run: no sandbox, no execution.
+        sandbox_cmd = _sandbox_argv(cmd, workspace=tmp, home=sandbox_home)
+        env = _sandbox_env(
+            home=sandbox_home,
+            passthrough=_passthrough_env(),
+            extra={
+                "ASEP_EVAL_ARM": arm,
+                # Evaluation evidence only; identical for both arms.
+                "ASEP_EVAL_RECORD_DECISIONS": "1",
+            },
+        )
         try:
             proc = subprocess.run(
-                cmd,
+                sandbox_cmd,
                 cwd=tmp,
                 capture_output=True,
                 text=True,
@@ -1808,6 +2080,7 @@ def run_live(
                 token_semantics_verified=token_semantics_state(semantics),
                 arm_config=arm_config,
                 arm_config_verified=arm_config_verified,
+                isolated=True,
                 instrumentation_s=instrumentation_s,
             )
         wall = time.time() - started
@@ -1848,6 +2121,7 @@ def run_live(
             token_semantics_verified=token_semantics_state(semantics),
             arm_config=arm_config,
             arm_config_verified=arm_config_verified,
+            isolated=True,
             instrumentation_s=instrumentation_s,
         )
     except (OSError, RuntimeError) as exc:
@@ -1874,6 +2148,7 @@ def run_live(
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
         shutil.rmtree(oracle_root, ignore_errors=True)
+        shutil.rmtree(sandbox_home, ignore_errors=True)
 
 
 _BYPASS_REASONS = (

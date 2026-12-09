@@ -301,3 +301,42 @@ No live model request was made or authorized.
 - Execution environment: **BLOCKED** (no approved isolated environment).
 - Live measurements: **unavailable** (not authorized).
 - AC-14: **EXPERIMENTAL**.
+
+## Execution isolation integration (2026-12-09, baseline `399c3bb`)
+
+Operator approved bubblewrap and selected `opencode/subq-savant-1.4-free`.
+Live harness invocations now run inside a bubblewrap sandbox; without the
+facility the runner refuses (fail closed). Probes executed through the same
+invocation validate host home and `/tmp` hidden, host read-only, workspace
+writable, env allowlisted, pid namespace isolated and harness execution.
+`used`/`validated` come from the probe results, never from availability alone.
+
+| ID | Severity | Status | Root cause | Reproduction test | Fix | Verification evidence |
+|---|---|---|---|---|---|---|
+| S01 | High | RESOLVED | `run_live` executed the harness as a plain subprocess that inherited the host environment, filesystem and network; `_isolation_evidence` hardcoded `used=false, validated=false` | `tests/test_sandbox_isolation.py` (first run: 9 RED / 1 passed) | Shared `_sandbox_argv`/`_sandbox_env`; every live command is wrapped in bubblewrap with a private HOME, private `/tmp`, read-only host mounts, explicit env passthrough and pid namespace; readiness predicates derive from offline probes | Real probes pass on this host: all 7 guarantees true; live path refuses when bubblewrap is absent |
+
+### Residual limitation
+
+Network egress is **shared** (no approved filtering proxy; live requests need
+provider access). Egress filtering would require an approved proxy; the
+sandbox alone cannot provide it.
+
+### Gates (actuals)
+
+- `uv sync --locked` → 0; `ruff check .` → 0; `ruff format --check .` → 0
+  (73 files); `mypy --strict src/asep` → 0 (16 files).
+- `pytest --cov=asep --cov-branch` → **438 passed**, branch coverage **79%**.
+- `pip-audit` → 0; `uv build` → 0 (sdist + wheel).
+- Pilot dry run → 0, scope `pilot`, 12 planned pairs / 24 runs,
+  `ac14=EXPERIMENTAL`.
+- Readiness report → 0, `pilot_state=READY_FOR_AUTHORIZED_PILOT`,
+  `readiness=ready-not-authorized`, `execution_environment=verified`,
+  blocker `live_evaluation_not_authorized` only.
+
+### Qualifications after sandbox integration
+
+- Deterministic implementation: **verified** (438 tests, strict gates).
+- Pilot configuration: **configured/validated**.
+- Execution environment: **verified (bubblewrap)**; network shared.
+- Live measurements: **unavailable** (not authorized).
+- AC-14: **EXPERIMENTAL**.

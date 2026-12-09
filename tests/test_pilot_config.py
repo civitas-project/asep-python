@@ -41,14 +41,15 @@ def test_pilot_declares_budgets_accounting_and_artifacts() -> None:
     assert config["accounting"]["require_complete_usage"] is True
     assert config["accounting"]["require_verified_token_semantics"] is True
     assert config["artifacts"]["persist_raw_records"] is True
-    assert config["environment"]["isolation"] == "unknown"
+    assert config["environment"]["isolation"] == "bubblewrap"
+    assert config["environment"]["network"] == "shared"
 
 
-def test_pilot_is_configured_but_blocked_and_not_authorized() -> None:
+def test_pilot_is_configured_and_not_authorized() -> None:
     config = load_config()
-    # Configured and dry-run validated is not ready to execute: isolation is
-    # unvalidated, so the evidenced state is blocked, not "ready".
-    assert config["status"] == "blocked-by-environment"
+    # Readiness is computed at execution from the actual host; the plan itself
+    # is ready but never implicitly authorized.
+    assert config["status"] == "ready-not-authorized"
     assert config["scope"] == "pilot"
     assert "ASEP_LIVE_EVAL=1" in config["commands"]["live"]
     assert "--pilot benchmarks/pilot.toml" in config["commands"]["live"]

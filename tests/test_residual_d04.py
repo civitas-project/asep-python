@@ -191,8 +191,9 @@ def test_d04_runtime_capability_is_recorded_not_claimed() -> None:
     runtime = report["runtime"]
     assert runtime["harness_version_known"] is False
     isolation = runtime["isolation"]
-    assert isolation["used"] is False
-    assert isinstance(isolation["available"], bool)
-    assert "not a sandbox" in str(isolation["basis"]) or "not a sandbox" in str(
-        report["overall"]["isolation"]["basis"]
-    )
+    # The evidence is whatever the actual environment supports: used only when
+    # the facility is available, validated only from executed probes.
+    assert isolation["available"] == (ev.shutil.which("bwrap") is not None)
+    assert isolation["used"] == isolation["available"]
+    assert isinstance(isolation["validated"], bool)
+    assert isolation["basis"]

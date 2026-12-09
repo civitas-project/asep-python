@@ -4,9 +4,9 @@
 # them with ASEP_LIVE_EVAL=1. This file is the pilot plan, not a claim.
 
 kind = "asep-empirical-pilot"
-# Configured and validated is not ready to execute: the execution environment
-# (isolation) is unverified, so live execution stays blocked.
-status = "blocked-by-environment"
+# Configured, validated and isolation-verified on the pilot host; live
+# execution still requires explicit operator authorization.
+status = "ready-not-authorized"
 # A pilot is a small sample, not a qualification of every supported workload.
 scope = "pilot"
 
@@ -14,9 +14,10 @@ scope = "pilot"
 name = "opencode"
 version_pin = "v2.4.5"
 format = "json"
-# Explicitly selected free proxy model. Substituting another provider or a
-# paid model requires an explicit operator decision, never a silent default.
-model = "opencode/tinsel-alpha-free"
+# Explicitly selected free model (operator decision, 2026-12-09). Substituting
+# another provider or a paid model requires an explicit operator decision,
+# never a silent default.
+model = "opencode/subq-savant-1.4-free"
 
 [design]
 # Matched native/ASEP pairs per (task, trial); arm order is seeded/balanced.
@@ -33,11 +34,15 @@ pairs = "matched"
 [environment]
 cache_policy = "fresh-workspace"
 workspace = "fresh temp dir per run"
-global_config = "sha256 recorded in the env fingerprint"
-oracle_fixtures = "snapshotted outside the model's writable scope"
-# bubblewrap is available on the pilot host but is not validated for live
-# model runs; a temp dir plus timeout is not isolation.
-isolation = "unknown"
+global_config = "not mounted into the sandbox; a fresh HOME is used"
+oracle_fixtures = "snapshotted outside the sandbox; /tmp is private"
+# Bubblewrap sandbox, validated by harmless offline probes through the same
+# invocation as live runs (host home and /tmp hidden, host read-only,
+# workspace writable, env allowlisted, pid namespace isolated).
+isolation = "bubblewrap"
+# Bubblewrap alone cannot filter egress; live model requests need provider
+# access. An approved proxy would be required for a strict network allowlist.
+network = "shared"
 
 [accounting]
 require_complete_usage = true

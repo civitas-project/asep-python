@@ -1,0 +1,206 @@
+"""Bubblewrap execution isolation for the empirical pilot.
+
+The sandbox is only claimed as validated from probes that actually run
+against the available facility; availability alone is never validation.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import shutil
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parent.parent
+
+_spec = importlib.util.spec_from_file_location(
+    "eval_paired_sandbox", REPO / "benchmarks" / "eval_paired.py"
+)
+assert _spec is not None and _spec.loader is not None
+ev = importlib.util.module_from_spec(_spec)
+sys.modules[_spec.name] = ev
+_spec.loader.exec_module(ev)
+
+REQUIRED_GUARANTEES = {
+    "host_home_hidden",
+    "host_tmp_private",
+    "host_read_only",
+    "workspace_writable",
+    "credentials_allowlisted",
+    "pid_isolated",
+    "harness_runs",
+}
+
+
+def _fake_bwrap(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ev.shutil, "which", lambda name: "/usr/bin/bwrap")
+
+
+# -- environment allowlist ---------------------------------------------------
+
+
+def test_sandbox_env_inherits_no_host_secret(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ASEP_TEST_HOST_SECRET", "leak")
+    env = ev._sandbox_env(home=Path("/tmp/sandbox-home"))
+    assert "ASEP_TEST_HOST_SECRET" not in env
+    assert env["HOME"] == "/tmp/sandbox-home"
+
+
+def test_sandbox_env_passthrough_is_explicit(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ASEP_TEST_PROVIDER_KEY", "explicit")
+    env = ev._sandbox_env(home=Path("/tmp/sandbox-home"), passthrough=["ASEP_TEST_PROVIDER_KEY"])
+    assert env["ASEP_TEST_PROVIDER_KEY"] == "explicit"
+
+
+# -- command construction ----------------------------------------------------
+
+
+def test_sandbox_argv_binds_workspace_after_private_tmp(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    home = tmp_path / "home"
+    workspace.mkdir()
+    home.mkdir()
+    argv = ev._sandbox_argv(
+        ["/usr/bin/true"],
+        workspace=workspace,
+        home=home,
+        bwrap="/usr/bin/bwrap",
+    )
+    assert argv[0] == "/usr/bin/bwrap"
+    assert "--unshare-pid" in argv
+    assert "--die-with-parent" in argv
+    assert "--unshare-net" not in argv  # provider access is required for live runs
+    assert argv.index("--tmpfs") < argv.index(str(workspace))
+    bind = argv.index("--bind", argv.index("--tmpfs"))
+    assert argv[bind + 1 : bind + 3] == [str(workspace), str(workspace)]
+    assert str(home) in argv
+    assert argv[-1] == "/usr/bin/true"
+
+
+# -- evidence derivation -----------------------------------------------------
+
+
+def test_isolation_evidence_fails_closed_without_bwrap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(ev.shutil, "which", lambda name: None)
+    evidence = ev._isolation_evidence()
+    assert evidence["available"] is False
+    assert evidence["used"] is False
+    assert evidence["validated"] is False
+
+
+def test_isolation_evidence_requires_every_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    _fake_bwrap(monkeypatch)
+    evidence = ev._isolation_evidence(
+        probe_runner=lambda probe: probe.name != "credentials_allowlisted"
+    )
+    assert evidence["used"] is True
+    assert evidence["validated"] is False
+    guarantees = evidence["guarantees"]
+    assert isinstance(guarantees, dict)
+    assert guarantees["credentials_allowlisted"] is False
+    assert guarantees["host_tmp_private"] is True
+    # Network filtering is not available from bubblewrap alone; it is recorded
+    # as a limitation, never silently dropped.
+    assert str(evidence["network"]).startswith("shared")
+
+
+def test_isolation_evidence_validated_only_when_all_probes_pass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _fake_bwrap(monkeypatch)
+    evidence = ev._isolation_evidence(probe_runner=lambda probe: True)
+    assert evidence["used"] is True
+    assert evidence["validated"] is True
+    guarantees = evidence["guarantees"]
+    assert isinstance(guarantees, dict)
+    assert set(guarantees) == REQUIRED_GUARANTEES
+    assert all(guarantees.values())
+
+
+def test_probe_specs_are_self_contained_and_cover_the_guarantees(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    home = tmp_path / "home"
+    workspace.mkdir()
+    home.mkdir()
+    marker = tmp_path / "host-secret"
+    marker.write_text("secret")
+    specs = ev._sandbox_probe_specs(
+        workspace=workspace,
+        home=home,
+        hidden_marker=marker,
+        bwrap="/usr/bin/bwrap",
+    )
+    assert {spec.name for spec in specs} == REQUIRED_GUARANTEES
+    for spec in specs:
+        assert spec.argv[0] == "/usr/bin/bwrap"
+        assert spec.argv[-2] == "-c"
+
+
+# -- the runner actually uses the sandbox -------------------------------------
+
+
+def _task() -> ev.Task:
+    return ev.Task(
+        task_id="sandbox-probe",
+        family="probe",
+        prompt="probe",
+        build=lambda root: (root / "input.txt").write_text("hello", encoding="utf-8"),
+        oracle=lambda root, text, oracle_root: True,
+        golden=lambda root: "",
+        representative=True,
+    )
+
+
+def test_run_live_refuses_unsandboxed_execution(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ev.shutil, "which", lambda name: None)
+
+    def forbidden(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("harness was invoked without isolation")
+
+    monkeypatch.setattr(ev.subprocess, "run", forbidden)
+    record = ev.run_live(_task(), "native", 0, "opencode/subq-savant-1.4-free")
+    assert record.correct is False
+    assert "isolation" in record.error.lower()
+    assert record.isolated is not True
+
+
+def test_run_live_executes_the_harness_inside_the_sandbox(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, object] = {}
+
+    def fake_sandbox(command: list[str], **_kwargs: object) -> list[str]:
+        captured["command"] = command
+        return ["SANDBOX", *command]
+
+    def fake_run(argv: list[str], **kwargs: object) -> object:
+        captured["argv"] = argv
+        captured["env"] = kwargs.get("env")
+        return ev.subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(ev, "_sandbox_argv", fake_sandbox)
+    monkeypatch.setattr(ev.subprocess, "run", fake_run)
+    monkeypatch.setenv("ASEP_TEST_HOST_SECRET", "leak")
+    record = ev.run_live(_task(), "native", 0, "opencode/subq-savant-1.4-free")
+    assert captured["command"][0] == "opencode"
+    assert captured["argv"][0] == "SANDBOX"
+    env = captured["env"]
+    assert isinstance(env, dict)
+    assert "ASEP_TEST_HOST_SECRET" not in env
+    assert record.isolated is True
+
+
+@pytest.mark.skipif(
+    shutil.which("bwrap") is None or shutil.which("opencode") is None,
+    reason="bubblewrap and the opencode harness are required for the real probe",
+)
+def test_real_bwrap_probes_validate_this_host() -> None:
+    evidence = ev._isolation_evidence()
+    assert evidence["available"] is True
+    assert evidence["validated"] is True, evidence
