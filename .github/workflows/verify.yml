@@ -7,6 +7,10 @@ on:
 permissions:
   contents: read
 
+env:
+  # .python-version (3.12) must not override the matrix interpreter.
+  UV_PYTHON: ${{ matrix.python-version }}
+
 jobs:
   verify:
     runs-on: ubuntu-latest
@@ -15,20 +19,35 @@ jobs:
       matrix:
         python-version: ["3.12", "3.14"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v6
+      - name: Cache uv downloads (per-interpreter)
+        uses: actions/cache@v4
         with:
-          enable-cache: true
+          path: ~/.cache/uv
+          key: uv-${{ runner.os }}-${{ matrix.python-version }}-${{ hashFiles('uv.lock') }}
+          restore-keys: |
+            uv-${{ runner.os }}-${{ matrix.python-version }}-
+      - name: Install pinned Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
       - name: Set up Python ${{ matrix.python-version }}
         run: uv python install ${{ matrix.python-version }}
-      - name: Locked sync
-        run: uv sync --locked
+      - name: Locked sync (matrix interpreter)
+        run: uv sync --locked --python ${{ matrix.python-version }}
+      - name: Verify interpreter inside uv environment
+        run: |
+          uv run python -c "import sys; assert sys.version_info[:2] == tuple(map(int, '${{ matrix.python-version }}'.split('.'))), sys.version"
+          uv run python --version
       - name: Ruff check
         run: uv run ruff check .
       - name: Ruff format
         run: uv run ruff format --check .
       - name: mypy strict (all first-party modules)
         run: uv run mypy --strict src/asep
+      - name: Bridge fixtures (Bun required, never skipped)
+        run: uv run pytest tests/test_opencode_bridge.py -v
       - name: Tests with coverage
         run: uv run pytest --cov=asep --cov-branch --cov-report=term-missing -q
       - name: Dependency audit
@@ -39,5 +58,6 @@ jobs:
         run: |
           uv venv /tmp/asep-smoke --python ${{ matrix.python-version }}
           uv pip install --python /tmp/asep-smoke/bin/python dist/asep-*.whl
+          /tmp/asep-smoke/bin/python -c "import sys; assert sys.version_info[:2] == tuple(map(int, '${{ matrix.python-version }}'.split('.'))), sys.version"
           /tmp/asep-smoke/bin/python -m asep --help >/dev/null
           /tmp/asep-smoke/bin/python -m asep --version

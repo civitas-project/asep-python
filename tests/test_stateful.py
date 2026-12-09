@@ -137,6 +137,20 @@ class RecoveryLifecycle(RuleBasedStateMachine):
         self.clock[0] += days * 86_400.0
 
     @rule()
+    def direct_blob_consistency(self) -> None:
+        # B05: direct blob:<digest> recovery agrees with the tracked
+        # ref-bound association while it is valid, and refuses after.
+        for ref, (data, expires) in list(self.blobs.items()):
+            digest = ref.removeprefix("blob:")
+            direct = self.svc.recover(f"blob:{digest}")
+            if self.clock[0] < expires:
+                assert direct.status == "ok", ref
+                assert direct.data == data
+            else:
+                assert direct.status in {"expired", "unavailable"}, ref
+                assert direct.data is None
+
+    @rule()
     def purge(self) -> None:
         self.svc.purge_expired()
         for ref, (_data, expires) in self.blobs.items():
@@ -196,6 +210,11 @@ class ContextCompilation(RuleBasedStateMachine):
         )
         if budget is not None and bundle.used_estimate_tokens > budget:
             assert bundle.sufficiency is not Sufficiency.SUFFICIENT
+            # B03: over-budget only as an explicit unsatisfiable response,
+            # never as a silently oversized bundle.
+            assert any("budget-unsatisfiable" in u for u in bundle.unknown)
+        if budget is not None and not any("budget-unsatisfiable" in u for u in bundle.unknown):
+            assert bundle.used_estimate_tokens <= budget
         # Every span slices the live source bytes exactly.
         for item in bundle.items:
             live = (self.root / item.relpath).read_bytes()
@@ -206,6 +225,15 @@ class ContextCompilation(RuleBasedStateMachine):
             res = self.svc.recover(item.ref_id)
             assert res.status == "ok"
             assert res.data == live
+
+    @rule(
+        query=sampled_from(["needle", "alpha", "chain", "beta_fn"]),
+        budget=sampled_from([None, 50, 200, 10_000]),
+    )
+    def query_only_never_sufficient(self, query: str, budget: int | None) -> None:
+        # B02: query-only retrieval establishes no semantic coverage claim.
+        bundle = self.svc.build_context(query=query, budget_tokens=budget)
+        assert bundle.sufficiency is not Sufficiency.SUFFICIENT
 
 
 def test_source_lifecycle_stateful() -> None:

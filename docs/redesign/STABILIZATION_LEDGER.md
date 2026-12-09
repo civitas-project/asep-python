@@ -66,3 +66,74 @@ Directive: audit/stabilize/qualify baseline
   (net-benefit gate), context budget 30→60 (honest A03 costs), Antigravity
   hook expectation {} (A08), bridge session-hook removal coverage.
 - No commit/push performed (not authorized by this directive).
+
+## Residual directive addendum (2026-12-09, baseline `0901b01`)
+
+Sequential B01–B09. Every row: regression test written first (RED),
+root-cause fix, GREEN verification. No commit/push (not authorized).
+
+| ID | Severity | Status | Root cause | Reproduction test | Fix | Verification evidence |
+|---|---|---|---|---|---|---|
+| B01 | High | RESOLVED (local) | CI run 48106294291: Bun missing (bridge tests failed, never reached audit/build/smoke); `.python-version` 3.12 forced both matrix jobs | workflow inspection + local bridge run | pinned `oven-sh/setup-bun` 1.4.5 before tests; `UV_PYTHON` + `uv sync --python ${{matrix}}`; in-env version assert inside uv env and smoke venv; per-interpreter cache key; checkout@v5/setup-uv@v6/cache@v4; dedicated bridge step (never skipped) | YAML parsed locally; bridge suite 6/6 under bun 1.4.5; 3.14.10 wheel-venv full suite passes. **Remote CI not claimed**: no push/run authorized in this directive |
+| B02 | High | RESOLVED | SUFFICIENT despite ambiguous anchors, unresolved mandatory deps, incomplete discovery, hop-limit truncation, missed mandatory materialization, query-only retrieval (probe: all six cases returned SUFFICIENT) | `test_residual_b02_b03.py` B02 tests (RED pre-fix) | `IndexReport.complete` preserved into build_context; ambiguous anchors reported `ambiguous-anchor:` and never resolved; `sufficiency_for(complete=...)` gate (coverage requires complete discovery, no ambiguity/truncation/unresolved deps/material misses/rank drops, anchors present); `expand_dependencies` marks hop-limit frontier truncation; denied/unavailable for any ranked candidate and mandatory `no-match:` count as missed materialization; query-only capped at PARTIAL | B02 tests GREEN; probe rerun: all cases PARTIAL; stateful query-only invariant |
+| B03 | High | RESOLVED | Budget downgraded sufficiency but returned oversized bundles (used 75 > budget 5) | `test_residual_b03_*` budget tests | `admit_items(overhead=...)` reserves fixed mandatory metadata; iterative enforcement on the actual rendered surfaces (text+JSON fixed point): drop lowest-ranked optional items deterministically until the bundle fits; mandatory evidence that cannot fit yields BLOCKED + `budget-unsatisfiable` unknown + omitted reason (never silent oversize, never estimated-as-measured tokens) | tiny-budget/UTF-8/mandatory tests GREEN; Hypothesis invariant: used<=budget or explicit unsatisfiable |
+| B04 | High | RESOLVED | FTS5 unicode61 prefix search missed interior substrings (`xotic`→∅), silent 500 cap hid candidates, empty FTS returned no fallback | `test_residual_b04.py` differential suite | trigram FTS (`tokenize='trigram case_sensitive 0'`, Python-side `lower()` folding incl. Unicode); candidate semantics = full-query OR token substring (Unicode tokens split on `_`/punctuation) proven against exhaustive reference; short terms (<3) or incomplete coverage → explicit scan fallback (`None`), never truncation (limit removed); legacy unicode61 tables migrated in place preserving bodies; index-time backfill of missing rows; publish/rollback/delete coherence preserved | 13-query differential vs reference GREEN; 600-file no-cap test; wipe→fallback→backfill; legacy migration; rollback coherence |
+| B05 | High | RESOLVED | Expiry lived on the per-digest `blobs` row: retaining identical bytes under source B renewed expired source A's recovery | `test_residual_b05.py` | schema v3: `blob_refs.expires_at` per (digest, ref_id) association; `put_blob` renews only its own association (legacy row keeps max expiry for reporting); per-association expiry in `_associated_blob`; direct `blob:` recovery expired iff no valid association; purge deletes expired associations and unlinks shared bytes only when orphaned; v2→v3 backfill from legacy row, v1→v2→v3 chain verified; concurrent retain/purge thread test | association-specific expiry, repeated-retention, purge-count, migration, concurrency tests GREEN |
+| B06 | High | RESOLVED (bounded guarantee) | SQLite connect, blob write/read/unlink, and `clear_all` were path-based: symlinked `.asep`/db/`-wal`/blob dirs silently redirected state outside the workspace | `test_residual_b06.py` (state-dir symlink RED pre-fix) | threat model documented in `storage.py` docstring (planted-symlink adversary guaranteed; active concurrent mutator + above-anchor identity explicitly out of model; POSIX dir_fd/O_NOFOLLOW required, fail-closed); dirfd-walk verification of state tree + db/sidecar `lstat`-nofollow checks before connect + `PRAGMA database_list` resolved-path recheck; blob temp-write/`os.replace`/read/unlink dirfd-relative with digest verification; fd-recursive `clear_all`; fd-based installer plugin-dir rmdir | 8 adversarial tests GREEN (symlinked state/db/-wal/blob-subdir/blob-file, clear_all descent, uninstall rmdir); existing symlink suites GREEN |
+| B07 | High | RESOLVED (harness); AC-14 stays EXPERIMENTAL | `evaluate_eligibility(integrity_ok=True, security_ok=True, secondary_ok=True)` constants; missing token fields coerced to 0; cache read double-counted (subset flags false); duplicate events undeduped; oracle `exec()` in controller; mislabeled/grep-only tasks; fixed arm order; positive point estimate qualifiable | `test_residual_b07.py` (16 tests) + updated `test_eval_harness.py` | tri-state evidence-derived predicates (ok/violated/unknown; missing evidence ⇒ EXPERIMENTAL, never PASS); parser: missing/malformed totals ⇒ unavailable (missing), validated AI-SDK subset semantics (cache/reasoning/cache-write subsets, no double count), provider part-id dedup; runs record env fingerprint (model/harness/python/platform/config hash/seed), fixture hash, matched pairs, usage completeness incl. timeout-partial streams; seeded balanced arm order; representative workloads (explore decoy fixture, real bug repair, interacting multi-file implementation, failure investigation, recovery requiring blob retrieval) with isolated subprocess pytest oracles (no `exec`); AC-14 blockers enumerated, DEMONSTRATED only with zero blockers | dry-run report: ac14 EXPERIMENTAL, blockers [synthetic_data, pilot_scale_sample, missing_hard_constraint_evidence]; gate passes only on complete synthetic records in tests (logic proof, not an empirical claim); **no live run performed** (not authorized) |
+| B08 | Medium | RESOLVED | Dependency expansion seeded only explicit anchors; query-matched symbols never seeded traversal. Additional defect found: relations loop reported `unresolved-call:` even for graph-resolved edges | `test_residual_b08.py` | query-matched symbols seed expansion (deduped with anchors, same evidence-based graph/bounds/truncation surfacing); relations loop consults the graph (edge to matching target = resolved, no false unknown) | query-seeded same-file/cross-file-import expansion GREEN; hop-limit truncation visible; ambiguity preserved; clean anchor chain now correctly SUFFICIENT |
+| B09 | High | RESOLVED | Handoff scoped only items; unknown entries filtered by string prefix leaked out-of-scope symbol names and externally-originating diagnostics; checkpoint taken from latest task regardless; checkpoint frame delimiters breakable by content; Claude/Codex SessionStart injected framed text with no established authority boundary | `test_residual_b09.py` | provenance-based diagnostic scoping from snapshot relations/symbols (path entries by relpath; unresolved-call kept iff caller in scope AND target not out-of-scope-only; anchor entries by in-scope definitions; unestablishable ⇒ omitted); scoped `omitted` metadata in handoff output/text; `checkpoint_text(task_id)` task isolation + frame-delimiter neutralization in all fields; SessionStart injection disabled on Claude/Codex (OpenCode/Antigravity already disabled) via hooks + installer CAPABILITIES + matrix downgrades | 8 B09 tests GREEN; hooks/installer/handoff suites GREEN with updated expectations |
+
+### Verification hardening (§12) and final gates (§13), actuals
+
+- Hypothesis: ContextCompilation gained budget-enforcement and
+  query-only-never-sufficient invariants; RecoveryLifecycle gained
+  direct-`blob:` consistency vs association expiry. Differential
+  retrieval (B04) and migration/retention invariants (B05) added.
+- Subprocess CLI/MCP coverage: suites already exercise both via real
+  subprocesses; in-process branch coverage for `cli.py`/`mcp_server.py`/
+  `__main__.py` remains 0%. Process-startup coverage plumbing was judged
+  impractical/fragile for this suite and was not added (documented
+  residual, not hidden).
+- Targeted mutmut on changed critical behavior
+  (`admit_items`, `sufficiency_for`, `expand_dependencies`; 92 mutants):
+  **89 killed**. Three equivalent survivors, justified: expand tail
+  check `and`→`or` (frontier empty ⇒ loop body no-op in both forms) and
+  two `graph.get(node, …)` default mutants (frontier nodes are
+  guaranteed graph keys, default unreachable). Earlier core-trio
+  survivors (filter internals, `information.py` equivalents) remain as
+  recorded in the MUT row above.
+- Gates: `uv sync --locked` → 0; `ruff check .` → 0; `ruff format
+  --check .` → 0 (60 files); `mypy --strict src/asep` → 0 (16 files);
+  `pytest --cov=asep --cov-branch` → **320 passed**, coverage 78%
+  (core 94–97%); `pip-audit` → 0 (clean; asep not on PyPI expected skip);
+  `uv build` → 0; wheel-from-sdist build → 0; Python 3.14.10 installed
+  wheel venv: full suite + CLI smoke pass; Bun bridge fixtures 6/6
+  (bun 1.4.5); paired-eval dry-run exit 0 with AC-14 EXPERIMENTAL.
+- pyperf (120-file fixture, `benchmarks/results/bench-b09-candidate.json`,
+  environment metadata embedded): index_cold 445 ms, index_warm 58.2 ms,
+  context_lexical 137 ms (±33 ms variance; short-token queries take the
+  explicit scan fallback), context_anchor 122 ms — vs post-stabilization
+  559 / 79.9 / 140.7 / 128.3 ms. (An early candidate showed warm-index
+  regression from a redundant snapshot in FTS backfill; profiling found
+  it and the fast path above removed it.)
+- Remote CI: **not run** — B01 workflow is fixed and locally validated,
+  but no push was authorized, so no PASS is claimed for run 48106294291's
+  successors.
+
+### Revised acceptance and qualifications
+
+- AC-01–AC-10, AC-12, AC-13, AC-15, AC-16: **PASS** (B07 hardened AC-13
+  accounting; B02/B03 harden AC-04).
+- AC-11: **PASS(fixture) / BLOCKED(live)** — Claude/Codex `add_context`
+  downgraded to disabled (B09); OpenCode scoped live evidence unchanged;
+  Antigravity/Codex/Claude live probes remain unavailable here.
+- AC-14: **EXPERIMENTAL** — harness no longer manufactures qualification;
+  no authorized multi-trial live evaluation exists.
+- Deterministic correctness qualification: **QUALIFIED** (320 tests,
+  strict gates, targeted mutation triaged; residuals: subprocess-surface
+  in-process coverage 0%, prior filter-internal mutation survivors).
+- Live harness compatibility qualification: **PARTIAL**.
+- Empirical token-efficiency qualification: **NOT QUALIFIED**.
+- Not production-ready while live-harness and AC-14 blockers remain.
+  No commit/push performed (not authorized by this directive).

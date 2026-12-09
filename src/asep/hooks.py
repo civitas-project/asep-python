@@ -12,6 +12,12 @@ or stop execution to simulate filtering:
   Its `SessionStart` injection surface is a system channel, so restored
   checkpoint data is never injected there either (A08).
 
+Automatic checkpoint injection (B09): SessionStart `additionalContext` is
+disabled on every harness. Textual framing alone does not establish that
+the harness presents restored content without instruction authority, and
+no live authority-isolation evidence exists for these surfaces; restored
+checkpoints remain available through explicit CLI/MCP restore instead.
+
 All handlers fail open to the native result on any internal problem except
 authorization denial, which simply yields no ASEP action.
 """
@@ -69,15 +75,10 @@ def handle_claude(
     if svc is None:
         return {}
     if event == "SessionStart":
-        text = svc.checkpoint_text()
-        if not text:
-            return {}
-        return {
-            "hookSpecificOutput": {
-                "hookEventName": "SessionStart",
-                "additionalContext": text,
-            }
-        }
+        # B09: automatic checkpoint injection disabled — the authority
+        # boundary of the additionalContext surface is not established
+        # (framing alone is not proof). Explicit restore via CLI/MCP.
+        return {}
     if event in ("PostToolUse", "PostToolUseFailure"):
         response = payload.get("tool_response")
         text = _text_from_response(response)
@@ -112,16 +113,10 @@ def handle_codex(
     service: AsepService | None = None,
 ) -> dict[str, Any]:
     svc = _service_for(payload, service)
-    if event == "SessionStart" and svc is not None:
-        text = svc.checkpoint_text()
-        if not text:
-            return {}
-        return {
-            "hookSpecificOutput": {
-                "hookEventName": "SessionStart",
-                "additionalContext": text,
-            }
-        }
+    _ = svc
+    if event == "SessionStart":
+        # B09: automatic checkpoint injection disabled (see module docstring).
+        return {}
     # PostToolUse / PreCompact / PostCompact / others: observe only.
     # Codex docs (checked 2026-12-08): updatedMCPToolOutput and suppressOutput
     # are parsed but not supported for PostToolUse; never block to filter.

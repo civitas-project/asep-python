@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 from dataclasses import dataclass, field
 from importlib import resources
@@ -60,7 +61,7 @@ CAPABILITIES: dict[str, list[dict[str, str]]] = {
         {
             "operation": "add_context",
             "surface": "SessionStart(additionalContext)",
-            "state": "fixture-verified",
+            "state": "disabled",
         },
         {"operation": "before_compaction", "surface": "PreCompact", "state": "documented"},
     ],
@@ -71,7 +72,7 @@ CAPABILITIES: dict[str, list[dict[str, str]]] = {
         {
             "operation": "add_context",
             "surface": "SessionStart(additionalContext)",
-            "state": "fixture-verified",
+            "state": "disabled",
         },
         {"operation": "before_compaction", "surface": "PreCompact", "state": "documented"},
     ],
@@ -181,6 +182,43 @@ def _contained_read(workspace: Path, rel: str) -> bytes | None:
             os.close(parent_fd)
     except OSError:
         return None
+
+
+def _contained_rmdir_if_empty(workspace: Path, rel: str) -> None:
+    """rmdir rel (single name) via its parent dirfd, only when empty.
+
+    A symlinked dir is left in place: rmdir is never attempted through a
+    link, and the parent fd walk itself refuses symlinked components.
+    """
+    parts = [p for p in rel.split("/") if p not in ("", ".")]
+    if len(parts) < 2 or ".." in parts:
+        return
+    try:
+        parent_fd = _open_parent_dirs(workspace, parts, create=False)
+    except OSError:
+        return
+    try:
+        try:
+            st = os.stat(parts[-1], dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            return
+        child_fd = os.open(
+            parts[-1],
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_DIRECTORY", 0),
+            dir_fd=parent_fd,
+        )
+        try:
+            if os.listdir(child_fd):
+                return
+        finally:
+            os.close(child_fd)
+        os.rmdir(parts[-1], dir_fd=parent_fd)
+    except OSError:
+        return
+    finally:
+        os.close(parent_fd)
 
 
 def _contained_unlink(workspace: Path, rel: str) -> None:
@@ -345,9 +383,7 @@ def _uninstall_opencode(workspace: Path, *, dry_run: bool) -> InstallResult:
     except InstallConflictError as exc:
         result.conflicts.append(str(exc))
         return result
-    plugin_dir = dest.parent
-    if plugin_dir.exists() and not plugin_dir.is_symlink() and not any(plugin_dir.iterdir()):
-        plugin_dir.rmdir()
+    _contained_rmdir_if_empty(workspace, dest.parent.relative_to(workspace).as_posix())
     _contained_unlink(
         workspace, _manifest_path(workspace, "opencode").relative_to(workspace).as_posix()
     )

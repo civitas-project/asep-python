@@ -40,7 +40,7 @@ correctness, not token savings (AC-14 stays experimental/off).
 |---|---|---|---|
 | binary absent in this environment (`claude` not found) | CLI / MCP baseline | documented; live BLOCKED | generic CLI/MCP tests |
 | Hooks docs checked 2026-12-08 | `PostToolUse` → `hookSpecificOutput.updatedToolOutput` | fixture-verified | `tests/test_hooks.py::test_claude_post_tool_use_replaces_with_updated_tool_output` |
-| Hooks docs checked 2026-12-08 | `SessionStart` → `additionalContext` | fixture-verified | `tests/test_hooks.py::test_claude_session_start_adds_checkpoint` |
+| Hooks docs checked 2026-12-08 | `SessionStart` → `additionalContext` | **disabled (B09)**: authority boundary not established; framing alone is not proof of isolation | `tests/test_residual_b09.py::test_b09_claude_and_codex_sessionstart_injection_disabled` |
 
 Next probe: install Claude Code, project-scope `asep install --harness
 claude-code`, run a scoped `pytest` tool call, compare native vs replaced
@@ -52,7 +52,7 @@ output, then `asep uninstall --harness claude-code`.
 |---|---|---|---|
 | `codex --version` → codex-cli 0.166.0 (local probe) | CLI / MCP baseline | documented; live model run not authorized | `tests/test_installer.py::test_doctor_probe_shape_for_all_harnesses` |
 | Hooks docs checked 2026-12-08 | `PostToolUse` replacement | **unsupported** (`updatedMCPToolOutput`/`suppressOutput` parsed but not supported) — ASEP observes only, never blocks to filter | `tests/test_hooks.py::test_codex_post_tool_use_observe_only_never_replace_or_block` |
-| Hooks docs checked 2026-12-08 | `SessionStart` → `additionalContext` | fixture-verified | `tests/test_hooks.py::test_codex_session_start_additional_context` |
+| Hooks docs checked 2026-12-08 | `SessionStart` → `additionalContext` | **disabled (B09)**: same authority-boundary reasoning as Claude | `tests/test_residual_b09.py::test_b09_claude_and_codex_sessionstart_injection_disabled` |
 
 Explicit MCP/CLI tools are the supported filtering path for Codex.
 

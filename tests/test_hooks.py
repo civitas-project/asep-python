@@ -65,11 +65,12 @@ def test_claude_without_snapshot_passes_native(tmp_path) -> None:
 
 
 def test_claude_session_start_adds_checkpoint(tmp_path) -> None:
+    # B09: automatic checkpoint injection disabled — the additionalContext
+    # authority boundary is not established by framing alone.
     svc = make_service(tmp_path)
     assert handle_claude("SessionStart", {"cwd": str(svc.root)}, svc) == {}
     save_checkpoint(svc)
-    result = handle_claude("SessionStart", {"cwd": str(svc.root)}, svc)
-    assert "fix allocate" in result["hookSpecificOutput"]["additionalContext"]
+    assert handle_claude("SessionStart", {"cwd": str(svc.root)}, svc) == {}
 
 
 def test_codex_post_tool_use_observe_only_never_replace_or_block(tmp_path) -> None:
@@ -90,11 +91,11 @@ def test_codex_post_tool_use_observe_only_never_replace_or_block(tmp_path) -> No
 
 
 def test_codex_session_start_additional_context(tmp_path) -> None:
+    # B09: automatic checkpoint injection disabled (see Claude test above).
     svc = make_service(tmp_path)
     save_checkpoint(svc)
     payload = {"source": "compact", "cwd": str(svc.root), "hook_event_name": "SessionStart"}
-    result = handle_codex("SessionStart", payload, svc)
-    assert "fix allocate" in result["hookSpecificOutput"]["additionalContext"]
+    assert handle_codex("SessionStart", payload, svc) == {}
 
 
 def test_antigravity_observe_only_no_system_injection(tmp_path) -> None:

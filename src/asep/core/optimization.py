@@ -360,6 +360,13 @@ def expand_dependencies(
                         truncated = True
         frontier = next_frontier
         hops += 1
+    if frontier and hops >= max_hops:
+        # Hop limit stopped traversal with unvisited neighbors remaining:
+        # coverage beyond the horizon is unknown, not established (B02).
+        for node in frontier:
+            for neighbor in graph.get(node, ()):
+                if neighbor in graph and neighbor not in seen:
+                    truncated = True
     return ExpansionResult(
         visited=tuple(visited), unresolved=tuple(sorted(unresolved)), truncated=truncated
     )

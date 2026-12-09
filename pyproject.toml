@@ -69,6 +69,9 @@ pytest_add_cli_args_test_selection = [
     "tests/test_core_optimization.py",
     "tests/test_stabilization.py",
     "tests/test_information_branches.py",
+    "tests/test_residual_b02_b03.py",
+    "tests/test_residual_b04.py",
+    "tests/test_residual_b08.py",
 ]
 also_copy = ["benchmarks", "bridges"]
 

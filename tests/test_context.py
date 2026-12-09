@@ -67,7 +67,12 @@ def test_small_file_bypass_returns_full_original(tmp_path) -> None:
 def test_budget_partial_is_explicit_never_silent_truncation(tmp_path) -> None:
     svc = AsepService(make_ws(tmp_path))
     bundle = svc.build_context(anchors=("allocate", "helper", "Store"), budget_tokens=60)
-    assert bundle.sufficiency is Sufficiency.PARTIAL
+    # B03: at 60 tokens no mandatory item fits with mandatory metadata, so
+    # the result is an explicit budget-unsatisfiable BLOCKED response (a
+    # status downgrade alone would not be budget enforcement).
+    assert bundle.sufficiency is Sufficiency.BLOCKED
+    assert bundle.items == ()
+    assert any("budget-unsatisfiable" in u for u in bundle.unknown)
     assert bundle.omitted
     # admitted items are complete excerpts, never cut mid-item
     live = (svc.root / "big.py").read_bytes()

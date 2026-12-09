@@ -38,7 +38,10 @@ def test_dry_run_validates_and_aggregates() -> None:
         harness_version="test",
     )
     assert report["overall"]["saving"] == pytest.approx(0.2)
-    assert report["overall"]["eligibility"] == "eligible"  # synthetic only
+    # B07: synthetic dry-run evidence can never qualify, however clean.
+    assert report["overall"]["eligibility"] != "eligible"
+    assert report["ac14"] == "EXPERIMENTAL"
+    assert "synthetic_data" in report["ac14_blockers"]
     assert report["overall"]["coverage_complete"] is True
     assert "no statistical significance" in report["conclusion"]  # n=1/arm
 

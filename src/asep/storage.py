@@ -5,6 +5,22 @@ optional content-addressed blob snapshots. Writes are single short
 transactions (`BEGIN IMMEDIATE`); readers use owned connections and observe
 one coherent generation. A failed publish rolls back: new metadata is never
 paired with old spans.
+
+Filesystem threat model (B06): the workspace tree may contain hostile
+symlinks (checked-out repositories, other agents, tool output). ASEP
+guarantees that state operations never follow symlinked components at or
+below the state anchor (the workspace root for the default layout):
+SQLite/WAL sidecars are verified through a dirfd/O_NOFOLLOW walk before
+connecting and re-checked via `PRAGMA database_list` after; blobs are
+written and read dirfd-relatively with digest verification; purge/delete
+unlink dirfd-relatively and never descend into symlinked directories. A
+planted symlink fails closed (`CorruptStoreError`) instead of redirecting
+reads or writes outside the workspace. NOT guaranteed: an active attacker
+concurrently swapping path components while ASEP runs (SQLite opens by
+path, so a swap between verification and `sqlite3.connect` cannot be
+excluded by userspace alone); the workspace root path and ancestors above
+the state anchor are operator-trusted identity anchored at construction.
+Guarantees require POSIX `dir_fd`/`O_NOFOLLOW` primitives.
 """
 
 from __future__ import annotations
@@ -12,17 +28,19 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import secrets
 import sqlite3
+import stat as stat_module
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
 from asep.core.information import Relation, SourceSpan, SymbolRecord
 from asep.core.lifecycle import Checkpoint
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -96,6 +114,7 @@ CREATE TABLE IF NOT EXISTS blob_refs (
     digest TEXT NOT NULL,
     ref_id TEXT NOT NULL,
     relpath TEXT NOT NULL,
+    expires_at REAL NOT NULL DEFAULT 0,
     PRIMARY KEY (digest, ref_id)
 );
 CREATE TABLE IF NOT EXISTS capabilities (
@@ -162,11 +181,102 @@ class WorkspaceStore:
         self.db_path = db_path.resolve() if db_path is not None else self.state_dir / "asep.db"
         self.blobs_dir = self.db_path.parent / "blobs"
         self._fts_ok: bool | None = None
+        # Generation at which FTS coverage was last verified complete;
+        # publish_index maintains FTS transactionally, so re-verifying an
+        # unchanged generation is redundant (B04 backfill fast path).
+        self.fts_complete_generation: int | None = None
+
+    # -- contained state-directory access (B06) ---------------------------
+    _DIR_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_DIRECTORY", 0)
+
+    def _anchor_parts(self) -> tuple[Path, list[str]]:
+        """(anchor, parts) for the state dir; anchor is operator-trusted."""
+        parent = self.db_path.parent
+        try:
+            rel = parent.relative_to(self.root)
+        except ValueError:
+            return parent, []
+        return self.root, [p for p in rel.parts if p not in ("", ".")]
+
+    def _open_contained_dir(self, anchor: Path, parts: list[str], *, create: bool) -> int:
+        """Dirfd for anchor/parts, O_NOFOLLOW per component below anchor."""
+        try:
+            fd = os.open(anchor, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        except FileNotFoundError:
+            anchor.mkdir(parents=True, exist_ok=True)
+            fd = os.open(anchor, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            for part in parts:
+                try:
+                    next_fd = os.open(part, self._DIR_FLAGS, dir_fd=fd)
+                except FileNotFoundError:
+                    if not create:
+                        raise
+                    os.mkdir(part, 0o700, dir_fd=fd)
+                    next_fd = os.open(part, self._DIR_FLAGS, dir_fd=fd)
+                os.close(fd)
+                fd = next_fd
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
+    def _state_dir_fd(self, *, create: bool) -> int:
+        anchor, parts = self._anchor_parts()
+        return self._open_contained_dir(anchor, parts, create=create)
+
+    @staticmethod
+    def _open_subdir(parent_fd: int, name: str, *, create: bool) -> int:
+        try:
+            return os.open(name, WorkspaceStore._DIR_FLAGS, dir_fd=parent_fd)
+        except FileNotFoundError:
+            if not create:
+                raise
+            os.mkdir(name, 0o700, dir_fd=parent_fd)
+            return os.open(name, WorkspaceStore._DIR_FLAGS, dir_fd=parent_fd)
+
+    def _verify_db_files(self, state_fd: int) -> None:
+        """Refuse symlinked db/sidecar files verified dirfd-relatively."""
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            name = self.db_path.name + suffix
+            try:
+                st = os.stat(name, dir_fd=state_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise CorruptStoreError(f"unverifiable state file {name}: {exc}") from exc
+            if stat_module.S_ISLNK(st.st_mode):
+                raise CorruptStoreError(f"symlinked state file refused: {name}")
+            if suffix == "" and not stat_module.S_ISREG(st.st_mode):
+                raise CorruptStoreError(f"state database is not a regular file: {name}")
+
+    def _open_blob_subdir(self, digest: str, *, create: bool) -> int:
+        state_fd = self._state_dir_fd(create=create)
+        try:
+            blobs_fd = self._open_subdir(state_fd, "blobs", create=create)
+        except BaseException:
+            os.close(state_fd)
+            raise
+        try:
+            return self._open_subdir(blobs_fd, digest[:2], create=create)
+        finally:
+            os.close(blobs_fd)
+            os.close(state_fd)
 
     # -- connections -----------------------------------------------------
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        # B06: verify the state tree dirfd-relatively before SQLite opens
+        # anything by path, then confirm SQLite opened the verified file.
+        expected = self.db_path if self.db_path.is_absolute() else self.db_path.resolve()
+        try:
+            state_fd = self._state_dir_fd(create=True)
+        except OSError as exc:
+            raise CorruptStoreError(f"symlinked or unverifiable state path refused: {exc}") from exc
+        try:
+            self._verify_db_files(state_fd)
+        finally:
+            os.close(state_fd)
         conn: sqlite3.Connection | None = None
         try:
             conn = sqlite3.connect(self.db_path, timeout=5.0)
@@ -177,6 +287,9 @@ class WorkspaceStore:
                 conn.execute("PRAGMA journal_mode = WAL")
             except sqlite3.OperationalError:
                 conn.execute("PRAGMA journal_mode = DELETE")
+            row = conn.execute("PRAGMA database_list").fetchone()
+            if row is not None and row[2] and Path(str(row[2])).resolve() != expected:
+                raise CorruptStoreError("database path redirected outside verified state dir")
             yield conn
         except sqlite3.OperationalError as exc:
             if "locked" in str(exc).lower():
@@ -199,6 +312,9 @@ class WorkspaceStore:
                 )
             elif int(row[0]) == 1:
                 self._migrate_v1_to_v2(conn)
+                self._migrate_v2_to_v3(conn)
+            elif int(row[0]) == 2:
+                self._migrate_v2_to_v3(conn)
             elif int(row[0]) != SCHEMA_VERSION:
                 raise CorruptStoreError(
                     f"unsupported schema_version {row[0]} (expected {SCHEMA_VERSION})"
@@ -217,22 +333,58 @@ class WorkspaceStore:
             " SELECT digest, ref_id, relpath FROM blobs"
         )
         conn.execute(
+            "INSERT INTO meta(key, value) VALUES('schema_version', '2')"
+            " ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+        )
+
+    def _migrate_v2_to_v3(self, conn: sqlite3.Connection) -> None:
+        # B05: retention/authorization expiry becomes association-specific.
+        # Backfill each association's expiry from the legacy per-digest
+        # blobs row; associations without one start expired (0), which is
+        # the safe value. Shared bytes stay in the content-addressed store.
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(blob_refs)").fetchall()}
+        if "expires_at" not in cols:
+            conn.execute("ALTER TABLE blob_refs ADD COLUMN expires_at REAL NOT NULL DEFAULT 0")
+        conn.execute(
+            "UPDATE blob_refs SET expires_at="
+            " COALESCE((SELECT expires_at FROM blobs WHERE blobs.digest=blob_refs.digest), 0)"
+            " WHERE expires_at IS NULL OR expires_at=0"
+        )
+        conn.execute(
             "INSERT INTO meta(key, value) VALUES('schema_version', ?)"
             " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             (str(SCHEMA_VERSION),),
         )
 
+    _FTS_CREATE = (
+        "CREATE VIRTUAL TABLE IF NOT EXISTS {name}"
+        " USING fts5(relpath UNINDEXED, ref_id UNINDEXED, body,"
+        " tokenize='trigram case_sensitive 0')"
+    )
+
     def _probe_fts(self) -> None:
         try:
             with self._connect() as conn:
-                conn.execute(
-                    "CREATE VIRTUAL TABLE IF NOT EXISTS file_fts"
-                    " USING fts5(relpath UNINDEXED, ref_id UNINDEXED, body)"
-                )
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute("SELECT sql FROM sqlite_master WHERE name='file_fts'").fetchone()
+                if row is None:
+                    conn.execute(self._FTS_CREATE.format(name="file_fts"))
+                elif "trigram" not in str(row[0]).lower():
+                    # Pre-B04 unicode61 table: prefix matching cannot prove
+                    # substring recall. Migrate in place, preserving bodies
+                    # (lowercased in Python for Unicode-aware folding):
+                    # trigram search then proves the substring superset.
+                    bodies = conn.execute("SELECT relpath, ref_id, body FROM file_fts").fetchall()
+                    conn.execute("DROP TABLE file_fts")
+                    conn.execute(self._FTS_CREATE.format(name="file_fts"))
+                    conn.executemany(
+                        "INSERT INTO file_fts(relpath, ref_id, body) VALUES(?,?,?)",
+                        [(r[0], r[1], str(r[2]).lower()) for r in bodies],
+                    )
                 conn.commit()
             self._fts_ok = True
         except sqlite3.OperationalError:
-            self._fts_ok = False  # platform sqlite without FTS5: scan fallback
+            self._fts_ok = False  # platform sqlite without FTS5/trigram: scan fallback
 
     @property
     def fts_available(self) -> bool:
@@ -360,7 +512,7 @@ class WorkspaceStore:
                     if self._fts_ok:
                         conn.execute(
                             "INSERT INTO file_fts(relpath, ref_id, body) VALUES(?,?,?)",
-                            (source.relpath, source.ref_id, source.body),
+                            (source.relpath, source.ref_id, source.body.lower()),
                         )
                     for symbol in source.symbols:
                         span = symbol.span
@@ -495,25 +647,61 @@ class WorkspaceStore:
         return generation, sources, symbols, relations
 
     # -- FTS lexical retrieval ----------------------------------------------
-    def fts_search_refs(self, terms: list[str], *, limit: int = 500) -> list[str] | None:
-        """Ref ids whose indexed body matches any term (prefix), best bm25 first.
+    def fts_missing_refs(self, ref_ids: list[str]) -> list[str]:
+        """Source refs with no FTS row (backfill candidates; B04)."""
+        if not self.fts_available or not ref_ids:
+            return []
+        with self._connect() as conn:
+            present = {
+                str(r[0]) for r in conn.execute("SELECT DISTINCT ref_id FROM file_fts").fetchall()
+            }
+        return [r for r in ref_ids if r not in present]
 
-        Returns None when FTS5 is unavailable (caller falls back to scanning).
-        Terms are restricted to FTS-safe tokens by construction at the call
-        site; each term is sent as a quoted prefix query.
+    def fts_backfill(self, rows: list[tuple[str, str, str]]) -> None:
+        """Insert (ref_id, relpath, body) rows for sources missing from FTS."""
+        if not rows or not self.fts_available:
+            return
+        with self._connect() as conn:
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                for ref_id, relpath, body in rows:
+                    conn.execute("DELETE FROM file_fts WHERE ref_id=?", (ref_id,))
+                    conn.execute(
+                        "INSERT INTO file_fts(relpath, ref_id, body) VALUES(?,?,?)",
+                        (relpath, ref_id, body.lower()),
+                    )
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+
+    def fts_search_refs(self, terms: list[str]) -> list[str] | None:
+        """Ref ids whose trigram FTS body contains any term as a substring.
+
+        Returns None — signalling a full-scan fallback — when FTS5/trigram
+        is unavailable, when any term is shorter than one trigram (fewer
+        than 3 characters cannot be proven by trigram search), or when FTS
+        coverage is incomplete (a source has no FTS row, e.g. an older
+        database or an environment transition). Results are never silently
+        truncated: every matching ref is returned (B04).
         """
         if not self.fts_available:
             return None
-        parts = [f'body : "{t}"*' for t in terms]
-        if not parts:
+        if not terms:
             return []
+        if any(len(t) < 3 for t in terms):
+            return None
+        parts = [f'body : "{t.replace(chr(34), chr(34) * 2)}"' for t in terms]
         query = " OR ".join(parts)
         try:
             with self._connect() as conn:
+                total = conn.execute("SELECT COUNT(*) FROM sources").fetchone()[0]
+                covered = conn.execute("SELECT COUNT(DISTINCT ref_id) FROM file_fts").fetchone()[0]
+                if int(covered) < int(total):
+                    return None  # incomplete coverage: scan fallback
                 rows = conn.execute(
-                    "SELECT ref_id FROM file_fts WHERE file_fts MATCH ?"
-                    " ORDER BY bm25(file_fts) LIMIT ?",
-                    (query, limit),
+                    "SELECT ref_id FROM file_fts WHERE file_fts MATCH ? ORDER BY bm25(file_fts)",
+                    (query,),
                 ).fetchall()
         except sqlite3.OperationalError:
             return None  # malformed query against this build: scan fallback
@@ -545,6 +733,28 @@ class WorkspaceStore:
             ).fetchone()
         return str(row["relpath"]) if row else None
 
+    def blob_association(self, digest: str, ref_id: str) -> tuple[str, float] | None:
+        """(relpath, expires_at) for one association, else None (B05)."""
+        self.ensure_schema()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT relpath, expires_at FROM blob_refs WHERE digest=? AND ref_id=?",
+                (digest, ref_id),
+            ).fetchone()
+        if row is None:
+            return None
+        return str(row["relpath"]), float(row["expires_at"])
+
+    def blob_has_valid_association(self, digest: str, now: float) -> bool:
+        """True when at least one association for digest is unexpired."""
+        self.ensure_schema()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM blob_refs WHERE digest=? AND expires_at>?",
+                (digest, now),
+            ).fetchone()
+        return row is not None and int(row[0]) > 0
+
     def blob_row(self, digest: str) -> tuple[str, str, float] | None:
         """(ref_id, relpath, expires_at) for a tracked blob, else None."""
         self.ensure_schema()
@@ -559,56 +769,98 @@ class WorkspaceStore:
     def put_blob(self, data: bytes, *, ref_id: str, relpath: str, expires_at: float) -> str:
         digest = hashlib.sha256(data).hexdigest()
         self.ensure_schema()
-        target = self.blob_path(digest)
-        for component in (self.state_dir, self.blobs_dir, target.parent):
-            if component.is_symlink():
-                raise CorruptStoreError(f"symlinked state path refused: {component}")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if target.is_symlink():
-            raise CorruptStoreError(f"symlinked blob path refused: {target}")
-        if not target.exists():
-            import tempfile
-
-            fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=".tmp-")
-            tmp = Path(tmp_name)
+        # B06: temp write + atomic replace are dirfd-relative inside the
+        # verified blob subdir; no path component is re-resolved.
+        try:
+            sub_fd = self._open_blob_subdir(digest, create=True)
+        except OSError as exc:
+            raise CorruptStoreError(f"symlinked blob path refused: {exc}") from exc
+        tmp_name: str | None = None
+        try:
             try:
+                st = os.stat(digest, dir_fd=sub_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                st = None
+            if st is not None:
+                if stat_module.S_ISLNK(st.st_mode) or not stat_module.S_ISREG(st.st_mode):
+                    raise CorruptStoreError("symlinked blob path refused")
+                # Content-addressed dedup: identical bytes already stored.
+            else:
+                for _attempt in range(8):
+                    candidate = f".tmp-{secrets.token_hex(8)}"
+                    try:
+                        fd = os.open(
+                            candidate,
+                            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                            0o600,
+                            dir_fd=sub_fd,
+                        )
+                        tmp_name = candidate
+                        break
+                    except FileExistsError:
+                        continue
+                if tmp_name is None:
+                    raise CorruptStoreError("could not create blob temp file")
                 with os.fdopen(fd, "wb") as handle:
                     handle.write(data)
-                os.chmod(tmp, 0o600)
-                if hashlib.sha256(tmp.read_bytes()).hexdigest() != digest:
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                verify_fd = os.open(
+                    tmp_name,
+                    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+                    dir_fd=sub_fd,
+                )
+                with os.fdopen(verify_fd, "rb") as handle:
+                    written = handle.read()
+                if hashlib.sha256(written).hexdigest() != digest:
                     raise CorruptStoreError("blob digest verification failed during write")
-                os.replace(tmp, target)
-            except BaseException:
-                tmp.unlink(missing_ok=True)
-                raise
+                os.replace(tmp_name, digest, src_dir_fd=sub_fd, dst_dir_fd=sub_fd)
+                tmp_name = None
+        except BaseException:
+            if tmp_name is not None:
+                with suppress(OSError):
+                    os.unlink(tmp_name, dir_fd=sub_fd)
+            raise
+        finally:
+            os.close(sub_fd)
         with self._connect() as conn:
+            # The legacy per-digest row keeps the maximum expiry for
+            # reporting only; authoritative ownership is the association row
+            # below, renewed solely for THIS (digest, ref_id) (B05).
             conn.execute(
-                "INSERT OR REPLACE INTO blobs(digest, ref_id, relpath, size, created_at,"
-                " expires_at) VALUES(?,?,?,?,?,?)",
+                "INSERT INTO blobs(digest, ref_id, relpath, size, created_at,"
+                " expires_at) VALUES(?,?,?,?,?,?)"
+                " ON CONFLICT(digest) DO UPDATE SET"
+                " expires_at=MAX(blobs.expires_at, excluded.expires_at)",
                 (digest, ref_id, relpath, len(data), time.time(), expires_at),
             )
             conn.execute(
-                "INSERT OR IGNORE INTO blob_refs(digest, ref_id, relpath) VALUES(?,?,?)",
-                (digest, ref_id, relpath),
+                "INSERT INTO blob_refs(digest, ref_id, relpath, expires_at) VALUES(?,?,?,?)"
+                " ON CONFLICT(digest, ref_id) DO UPDATE SET"
+                " relpath=excluded.relpath, expires_at=excluded.expires_at",
+                (digest, ref_id, relpath, expires_at),
             )
             conn.commit()
         return digest
 
     def get_blob(self, digest: str) -> bytes | None:
         try:
-            path = self.blob_path(digest)
-        except ValueError:
-            return None
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-        try:
-            fd = os.open(path, flags)
-        except OSError:
+            self.blob_path(digest)  # digest format validation
+            sub_fd = self._open_blob_subdir(digest, create=False)
+        except (OSError, ValueError):
             return None
         try:
+            fd = os.open(
+                digest,
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+                dir_fd=sub_fd,
+            )
             with os.fdopen(fd, "rb") as handle:
                 data = handle.read()
         except OSError:
             return None
+        finally:
+            os.close(sub_fd)
         if hashlib.sha256(data).hexdigest() != digest:
             return None
         return data
@@ -698,23 +950,32 @@ class WorkspaceStore:
         with self._connect() as conn:
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                # B05: expire associations individually; shared bytes are
+                # removed only when no valid association remains.
+                conn.execute("DELETE FROM blob_refs WHERE expires_at<=?", (now,))
                 rows = conn.execute(
-                    "SELECT digest FROM blobs WHERE expires_at<?", (now,)
+                    "SELECT digest FROM blobs WHERE digest NOT IN (SELECT digest FROM blob_refs)"
                 ).fetchall()
                 for row in rows:
+                    digest = str(row["digest"])
                     try:
-                        path = self.blob_path(row["digest"])
-                    except ValueError:
-                        continue  # tampered row: never unlink outside blobs dir
-                    if path.exists() and not path.is_symlink():
-                        path.unlink()
+                        self.blob_path(digest)  # validate format before any unlink
+                        sub_fd = self._open_blob_subdir(digest, create=False)
+                    except (OSError, ValueError):
+                        continue  # tampered row/subdir: never unlink outside blobs dir
+                    try:
+                        try:
+                            st = os.stat(digest, dir_fd=sub_fd, follow_symlinks=False)
+                        except FileNotFoundError:
+                            st = None
+                        # Unlink regular files dirfd-relatively only; a
+                        # planted symlink is left in place, never followed.
+                        if st is not None and stat_module.S_ISREG(st.st_mode):
+                            os.unlink(digest, dir_fd=sub_fd)
+                    finally:
+                        os.close(sub_fd)
                     counts["blobs"] += 1
-                conn.execute(
-                    "DELETE FROM blob_refs WHERE digest IN"
-                    " (SELECT digest FROM blobs WHERE expires_at<?)",
-                    (now,),
-                )
-                conn.execute("DELETE FROM blobs WHERE expires_at<?", (now,))
+                conn.execute("DELETE FROM blobs WHERE digest NOT IN (SELECT digest FROM blob_refs)")
                 cur = conn.execute(
                     "DELETE FROM checkpoints WHERE created_at<?", (checkpoint_cutoff,)
                 )
@@ -752,29 +1013,67 @@ class WorkspaceStore:
             rows = conn.execute("SELECT * FROM capabilities ORDER BY harness, operation").fetchall()
         return [dict(row) for row in rows]
 
+    @staticmethod
+    def _clear_dir_contents(dir_fd: int) -> None:
+        """Recursively delete contents dirfd-relatively; never follow links."""
+        for name in os.listdir(dir_fd):
+            st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            if stat_module.S_ISDIR(st.st_mode):
+                child_fd = os.open(name, WorkspaceStore._DIR_FLAGS, dir_fd=dir_fd)
+                try:
+                    WorkspaceStore._clear_dir_contents(child_fd)
+                finally:
+                    os.close(child_fd)
+                os.rmdir(name, dir_fd=dir_fd)
+            else:
+                # Regular files and symlinks alike: unlink removes the name
+                # itself, never a link target.
+                os.unlink(name, dir_fd=dir_fd)
+
     def clear_all(self) -> None:
         """Remove only this store's own state directory contents.
 
         Refuses symlinked state directories and never descends into symlinked
         subdirectories, so a planted symlink cannot redirect deletion outside
-        the workspace (ARCH §10).
+        the workspace (ARCH §10, B06). Deletion is dirfd-relative throughout.
         """
         state = self.db_path.parent
+        anchor, parts = self._anchor_parts()
+        if parts:
+            try:
+                parent_fd = self._open_contained_dir(anchor, parts[:-1], create=False)
+            except FileNotFoundError:
+                return
+            except OSError as exc:
+                raise CorruptStoreError(f"symlinked state path refused: {exc}") from exc
+            try:
+                try:
+                    state_fd = os.open(parts[-1], self._DIR_FLAGS, dir_fd=parent_fd)
+                except FileNotFoundError:
+                    return
+                except OSError as exc:
+                    raise CorruptStoreError(f"symlinked state directory refused: {state}") from exc
+                try:
+                    self._clear_dir_contents(state_fd)
+                finally:
+                    os.close(state_fd)
+                os.rmdir(parts[-1], dir_fd=parent_fd)
+            finally:
+                os.close(parent_fd)
+            return
+        # Custom db_path outside the workspace: the state dir is the anchor
+        # itself; open it O_NOFOLLOW and clear contents, then rmdir by path
+        # only after re-verifying it is a real directory.
+        try:
+            state_fd = os.open(state, self._DIR_FLAGS)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise CorruptStoreError(f"symlinked state directory refused: {state}") from exc
+        try:
+            self._clear_dir_contents(state_fd)
+        finally:
+            os.close(state_fd)
         if state.is_symlink():
             raise CorruptStoreError(f"symlinked state directory refused: {state}")
-        if not state.exists():
-            return
-        for dirpath, dirnames, filenames in os.walk(state, followlinks=False):
-            for name in filenames:
-                path = Path(dirpath) / name
-                path.unlink()  # unlinking a symlink removes the link, not its target
-            for name in list(dirnames):
-                link = Path(dirpath) / name
-                if link.is_symlink():
-                    link.unlink()
-                    dirnames.remove(name)
-        for dirpath, dirnames, _filenames in os.walk(state, topdown=False):
-            _ = dirnames
-            if Path(dirpath) != state:
-                Path(dirpath).rmdir()
         state.rmdir()

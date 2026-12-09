@@ -106,14 +106,20 @@ def admit_items(
     items: list[BudgetedItem] | tuple[BudgetedItem, ...],
     *,
     budget_tokens: int | None,
+    overhead: int = 0,
 ) -> tuple[list[BudgetedItem], list[OmittedItem]]:
     """Atomic admission: an item is admitted whole or omitted with a reason.
 
     Mandatory items are considered first; admission never truncates an item.
+    `overhead` reserves the fixed cost of mandatory metadata (headers,
+    omitted/unknown lines) that is always emitted with the bundle (B03):
+    items are admitted only within `budget_tokens - overhead`.
     """
     if budget_tokens is None:
         return list(items), []
-    remaining = budget_tokens
+    if overhead < 0:
+        raise ValueError("overhead must be >= 0")
+    remaining = budget_tokens - overhead
     admitted_ids: set[str] = set()
     ordered = [i for i in items if i.mandatory] + [i for i in items if not i.mandatory]
     for item in ordered:
@@ -130,11 +136,22 @@ def admit_items(
 
 
 def sufficiency_for(
-    *, anchors_resolved: bool, mandatory_omitted: bool, any_items: bool
+    *,
+    anchors_resolved: bool,
+    mandatory_omitted: bool,
+    any_items: bool,
+    complete: bool = True,
 ) -> Sufficiency:
+    """SUFFICIENT requires every required evidence class established (B02).
+
+    `complete=False` marks known-incomplete coverage (ambiguous anchors,
+    unresolved mandatory dependencies, incomplete discovery, truncated
+    expansion, unavailable sources, or query-only retrieval without
+    established semantic coverage): never sufficient.
+    """
     if not any_items:
         return Sufficiency.BLOCKED if anchors_resolved else Sufficiency.UNKNOWN
-    if mandatory_omitted or not anchors_resolved:
+    if mandatory_omitted or not anchors_resolved or not complete:
         return Sufficiency.PARTIAL
     return Sufficiency.SUFFICIENT
 
