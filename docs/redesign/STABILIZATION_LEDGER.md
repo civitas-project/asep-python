@@ -217,7 +217,10 @@ pass and the full suite is green. No commit/push.
 
 - Deterministic verification: **QUALIFIED** (381 tests, strict gates, targeted A/B).
 - Live compatibility: **PARTIAL** (live Claude/Antigravity probes still unavailable here).
-- Empirical readiness: **READY, NOT AUTHORIZED** (pilot config prepared; isolation UNKNOWN; token semantics must be verified from live versioned events).
+- Empirical readiness: **BLOCKED_BY_ENVIRONMENT** (superseded by the
+  preflight/execution-gate closure: the pilot config is prepared and the dry
+  run passes, but isolation is UNKNOWN and no live evaluation is authorized).
+  Token semantics must be verified from live versioned events.
 - Demonstrated token efficiency: **NONE** (AC-14 remains EXPERIMENTAL; the n=1 pilot was inconclusive).
 
 ## Empirical pilot readiness addendum (2026-12-09, directive baseline `ffb0c53`)
@@ -247,10 +250,12 @@ qualification predicate was relaxed.
 - `uv build` → 0 (sdist + wheel).
 - Pilot dry run (`--dry-run --pilot benchmarks/pilot.toml`) → 0, scope
   `pilot`, 12 planned pairs / 24 runs, `ac14=EXPERIMENTAL`.
-- Readiness report (`--readiness-report --pilot ...`) → 0,
-  `readiness=ready-not-authorized`, harness `v2.4.5` verified, model
-  `opencode/tinsel-alpha-free` listed, substitution not allowed, limits
-  report `strict_token_cap=false`.
+- Readiness report (`--readiness-report --pilot ...`) → 0. At the E baseline
+  this reported `readiness=ready-not-authorized`; that claim is superseded:
+  the preflight correctly classifies unvalidated isolation as
+  `BLOCKED_BY_ENVIRONMENT` (current state below). Harness `v2.4.5` is
+  verified, model `opencode/tinsel-alpha-free` is listed, substitution is not
+  allowed, and limits report `strict_token_cap=false`.
 - Remaining external blockers: isolation unvalidated (bubblewrap 0.13.1
   available, not used), live evaluation not authorized, token semantics and
   complete usage unverified until representative live events, pilot-scale
@@ -259,7 +264,40 @@ qualification predicate was relaxed.
 ### Qualifications after E closure
 
 - Deterministic verification: **QUALIFIED** (408 tests, strict gates).
-- Pilot readiness: **READY, NOT AUTHORIZED** (validated config and schedule;
-  no live calls).
+- Pilot readiness: **BLOCKED_BY_ENVIRONMENT** (validated config and schedule,
+  dry run passed; isolation unvalidated and live evaluation not authorized).
 - Empirical qualification: unchanged **EXPERIMENTAL** (AC-14); pilot
   readiness is not empirical qualification.
+
+## Execution gate closure addendum (2026-12-09, directive baseline `716baa7`)
+
+F01–F03. Focused F01/F02 tests were run against the baseline before the fix:
+**6 failed / 4 passed**. After the fix all pass and the full suite is green.
+No live model request was made or authorized.
+
+| ID | Severity | Status | Root cause | Reproduction test | Fix | Verification evidence |
+|---|---|---|---|---|---|---|
+| F01 | High | RESOLVED (gate); execution stays BLOCKED | The live path checked only capability problems: it never consulted the readiness decision, so an unvalidated execution environment or a failed offline validation could still reach the model runner; the ad-hoc live path had no environment or offline-validation gate at all | F01 tests (5; 3 RED at baseline) | `_offline_validation` is shared by the readiness report and `_live_gate`; `_pilot_readiness_now` is the single policy; `_live_gate` requires `ASEP_LIVE_EVAL=1` independently, refuses non-READY_FOR_AUTHORIZED_PILOT states, and applies the environment/offline-validation policy to the ad-hoc path too | unvalidated isolation, failed offline validation and the ad-hoc path each refuse without invoking the runner; a ready environment reaches the schedule; missing authorization refuses even when ready |
+| F02 | High | RESOLVED (policy); AC-14 stays EXPERIMENTAL | The stop rule treated every non-`True` semantics flag as failure, so a consistent but unexercised subset stopped the pilot, while the aggregate already treated it as UNKNOWN; contradictions and unexercised states were indistinguishable | F02 tests (5; 3 RED at baseline) | `_token_semantics_stop` stops on contradictions always, stops on unexercised only outside pilot scope, and leaves missing usage as "accounting unavailable"; the report keeps unexercised as UNKNOWN and never eligible; cache-write remains UNKNOWN | zero-valued subset does not stop a bounded pilot; unexercised stops outside it; contradiction stops; missing usage stops first; the same unexercised sample yields no stop but `token_semantics=unknown`, `coverage_complete=false`, not eligible, `ac14=EXPERIMENTAL` |
+| F03 | Medium | RESOLVED | IMPLEMENTATION_STATUS, the capability matrix and pilot.toml still said "READY, NOT AUTHORIZED" after the preflight had classified unvalidated isolation as blocked | documentation review against the generated readiness report | stale readiness claims replaced with the evidenced state; F01/F02 policy recorded | states separated: deterministic implementation verified, pilot configured, execution environment BLOCKED, live measurements unavailable, AC-14 EXPERIMENTAL |
+
+### Final gates (actuals)
+
+- `uv sync --locked` → 0; `ruff check .` → 0; `ruff format --check .` → 0
+  (72 files); `mypy --strict src/asep` → 0 (16 files).
+- `pytest --cov=asep --cov-branch` → **428 passed**, branch coverage **79%**.
+- `pip-audit` → 0; `uv build` → 0 (sdist + wheel).
+- Pilot dry run → 0, scope `pilot`, 12 planned pairs / 24 runs,
+  `ac14=EXPERIMENTAL`.
+- Readiness report → 0, `pilot_state=BLOCKED_BY_ENVIRONMENT`,
+  `readiness=blocked`; harness verified, model listed, execution environment
+  unverified, dry run passed, empirical qualification not-qualified. Blockers:
+  `isolation_unvalidated`, `live_evaluation_not_authorized`.
+
+### Qualifications after F closure
+
+- Deterministic implementation: **verified** (428 tests, strict gates).
+- Pilot configuration: **configured/validated** (dry run passed).
+- Execution environment: **BLOCKED** (no approved isolated environment).
+- Live measurements: **unavailable** (not authorized).
+- AC-14: **EXPERIMENTAL**.

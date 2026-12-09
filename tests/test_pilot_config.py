@@ -44,9 +44,11 @@ def test_pilot_declares_budgets_accounting_and_artifacts() -> None:
     assert config["environment"]["isolation"] == "unknown"
 
 
-def test_pilot_is_ready_but_not_authorized() -> None:
+def test_pilot_is_configured_but_blocked_and_not_authorized() -> None:
     config = load_config()
-    assert config["status"] == "ready-not-authorized"
+    # Configured and dry-run validated is not ready to execute: isolation is
+    # unvalidated, so the evidenced state is blocked, not "ready".
+    assert config["status"] == "blocked-by-environment"
     assert config["scope"] == "pilot"
     assert "ASEP_LIVE_EVAL=1" in config["commands"]["live"]
     assert "--pilot benchmarks/pilot.toml" in config["commands"]["live"]

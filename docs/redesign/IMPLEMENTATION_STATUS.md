@@ -236,8 +236,10 @@ smoke pass; Bun 1.4.5 bridge fixtures 6/6; paired-eval dry run 0 with AC-14
 EXPERIMENTAL. Same-host targeted A/B: no material runtime regression.
 
 Qualifications: deterministic verification **QUALIFIED**; live
-compatibility **PARTIAL**; empirical readiness **READY, NOT AUTHORIZED**;
-demonstrated token efficiency **NONE** (AC-14 EXPERIMENTAL).
+compatibility **PARTIAL**; empirical readiness **BLOCKED_BY_ENVIRONMENT**
+(superseded by the execution-gate closure: configured and dry-run validated,
+but isolation is unvalidated); demonstrated token efficiency **NONE**
+(AC-14 EXPERIMENTAL).
 
 ## Empirical pilot readiness (2026-12-09, directive baseline `ffb0c53`)
 
@@ -269,3 +271,49 @@ E01–E04 closed locally; full audit trail in `STABILIZATION_LEDGER.md`.
 - Offline pilot dry run and the machine-readable readiness report
   (`benchmarks/results/pilot-readiness.json`) pass. **No live calls were
   authorized or made**; AC-14 remains **EXPERIMENTAL**.
+
+## Execution gate closure (2026-12-09, directive baseline `716baa7`)
+
+F01–F03. Focused tests were run against the baseline first: of the new F01/F02
+tests, **6 failed / 4 passed** (blocked isolation, failed offline validation
+and ad-hoc live gating; unexercised semantics in a pilot; contradicted
+semantics; aggregate/stop policy consistency). After the fixes all pass and
+the full suite is green. No live model request was made or authorized.
+
+- **F01** reporting and execution now share one readiness policy
+  (`_pilot_readiness_now`, `_live_gate`). Live execution refuses when the
+  execution environment is unvalidated, when mandatory offline validation
+  fails, or when the harness/model capability check fails; explicit
+  authorization (`ASEP_LIVE_EVAL=1`) is required independently of readiness.
+  The gate covers both the pilot schedule and the ad-hoc live path, and a
+  blocked run never invokes the model runner.
+- **F02** stop rules and aggregate qualification now share one policy:
+  contradicted subset semantics stop the schedule; consistent but unexercised
+  semantics are tolerated only inside the bounded pilot, stay UNKNOWN and can
+  never qualify; missing/partial usage still stops as unavailable accounting;
+  cache-write semantics remain UNKNOWN. A legitimate zero-valued subset is not
+  a contradiction.
+- **F03** this status document, the stabilization ledger, the capability
+  matrix and `benchmarks/pilot.toml` now state the evidenced state instead of
+  the earlier readiness claim.
+
+Evidenced state, kept distinct:
+
+| Aspect | State |
+|---|---|
+| Deterministic implementation | **verified** (428 tests, strict gates) |
+| Pilot configuration and schedule | **configured/validated** (12 pairs / 24 runs, offline dry run passed) |
+| Execution environment | **BLOCKED** (isolation unvalidated; bubblewrap available but not approved, used or validated) |
+| Live measurements | **unavailable** (not authorized, no isolated live run) |
+| AC-14 | **EXPERIMENTAL** |
+
+Final gates: locked sync 0; ruff check/format 0 (72 files); mypy strict 0
+(16 files); **428 passed**, branch coverage 79%; `pip-audit` 0; `uv build` 0.
+Readiness report: `pilot_state=BLOCKED_BY_ENVIRONMENT`, `readiness=blocked`,
+stages `configuration=validated`, `harness=verified`, `model=listed`,
+`execution_environment=unverified`, `dry_run=passed`,
+`authorized_pilot=blocked`, `empirical_qualification=not-qualified`;
+blockers `isolation_unvalidated`, `live_evaluation_not_authorized`;
+qualification gaps `token_semantics_unverified`,
+`usage_accounting_unverified`, `pilot_scale_sample`,
+`native_arm_host_exposure`.

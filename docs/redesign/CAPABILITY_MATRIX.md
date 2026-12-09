@@ -72,7 +72,8 @@ Config location (workspace): `.agents/hooks.json`.
 |---|---|---|
 | Oracle independence from the model's writable scope | fixture-verified | `tests/test_residual_c05_c06.py`: authoritative fixture snapshot outside the task dir; unexpected fixture modification is an integrity failure |
 | Execution isolation | **UNKNOWN** | A subprocess, temp dir and timeout bound resources but share the user account, filesystem and network; this is not a security sandbox and the security predicate is never inferred from it |
-| Provider token semantics | recorded per report | `token_semantics` in the JSON report names the harness version and the validated subset relationships |
+| Live execution gate | **enforced** | Reporting and execution share one readiness policy; an unvalidated environment, a failed offline validation or missing operator authorization refuses execution before the model runner is invoked (`tests/test_residual_e01_e04.py` F01) |
+| Provider token semantics | recorded per report | `token_semantics` in the JSON report names the harness version and the validated subset relationships; contradictions abort, unexercised subsets stay UNKNOWN, cache-write accounting is unverified |
 | Empirical token savings | **EXPERIMENTAL** | No authorized live multi-trial evaluation with demonstrated isolation; AC-14 cannot qualify |
 
 ## Qualification-readiness evidence (D01–D05)
@@ -84,5 +85,6 @@ Config location (workspace): `.agents/hooks.json`.
 | Uncertainty estimates the primary objective | established | Stratified paired bootstrap of attributable tokens / accepted tasks; mean per-pair saving is descriptive only |
 | Provider token semantics | evidence-gated | Validated only from a known harness version and exercised subset fields; otherwise totals stay unavailable |
 | Execution isolation | **UNKNOWN** | bubblewrap 0.13.1 is available on this host but not validated for live model runs; a temp dir plus timeout is not isolation |
-| Empirical pilot | **READY, NOT AUTHORIZED** | `benchmarks/pilot.toml`; no live calls made |
+| Empirical pilot | **BLOCKED_BY_ENVIRONMENT** | `benchmarks/pilot.toml` is configured and validated and the offline dry run passes; isolation is unvalidated and live evaluation is not authorized, so live execution refuses to start |
+| Live measurements | **UNAVAILABLE** | No authorized, isolated live run exists; nothing is qualified from a dry run |
 | Empirical token savings | **EXPERIMENTAL** | AC-14 cannot qualify without authorized, isolated, complete-accounting evidence |

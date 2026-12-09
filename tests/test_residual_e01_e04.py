@@ -9,6 +9,7 @@ or an arm label.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import importlib.util
 import json
@@ -850,4 +851,148 @@ def test_e04_isolation_stays_unknown_with_exact_blocker() -> None:
     assert details["security"]["state"] == "unknown"
     assert "sandbox" in details["security"]["reason"].lower()
     assert report["runtime"]["isolation"]["used"] is False
+    assert report["ac14"] == "EXPERIMENTAL"
+
+
+# -- F01: readiness is enforced at execution ---------------------------------
+
+
+def _ready_capabilities(monkeypatch: pytest.MonkeyPatch, cfg: ev.PilotConfig) -> None:
+    monkeypatch.setenv("ASEP_LIVE_EVAL", "1")
+    monkeypatch.setattr(ev, "_probe_harness_version", lambda: "opencode v2.4.5")
+    monkeypatch.setattr(ev, "_available_models", lambda: [cfg.model])
+    monkeypatch.setattr(ev, "_isolation_evidence", _verified_isolation)
+
+
+def _unvalidated_isolation() -> dict[str, object]:
+    return {
+        "facility": "bubblewrap",
+        "binary": "/usr/bin/bwrap",
+        "available": True,
+        "version": "bubblewrap 0.13.1",
+        "used": False,
+        "validated": False,
+        "basis": "available but not validated for live model runs",
+    }
+
+
+def _forbid_runner(monkeypatch: pytest.MonkeyPatch) -> None:
+    def forbidden(*_args: object, **_kwargs: object) -> ev.RunRecord:
+        raise AssertionError("model runner was invoked")
+
+    monkeypatch.setattr(ev, "run_live", forbidden)
+
+
+def test_f01_unvalidated_isolation_refuses_live_execution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = ev.load_pilot_config(PILOT)
+    _ready_capabilities(monkeypatch, cfg)
+    monkeypatch.setattr(ev, "_isolation_evidence", _unvalidated_isolation)
+    _forbid_runner(monkeypatch)
+    assert ev.main(["--pilot", str(PILOT)]) == 2
+
+
+def test_f01_failed_offline_validation_refuses_live_execution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = ev.load_pilot_config(PILOT)
+    _ready_capabilities(monkeypatch, cfg)
+
+    def broken(*_args: object, **_kwargs: object) -> list[ev.RunRecord]:
+        raise RuntimeError("broken fixture")
+
+    monkeypatch.setattr(ev, "_dry_run_records", broken)
+    _forbid_runner(monkeypatch)
+    assert ev.main(["--pilot", str(PILOT)]) == 2
+
+
+def test_f01_authorization_is_required_independently_of_readiness(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = ev.load_pilot_config(PILOT)
+    _ready_capabilities(monkeypatch, cfg)
+    monkeypatch.delenv("ASEP_LIVE_EVAL", raising=False)
+    _forbid_runner(monkeypatch)
+    assert ev.main(["--pilot", str(PILOT)]) == 2
+
+
+def test_f01_adhoc_live_path_is_gated_too(monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = ev.load_pilot_config(PILOT)
+    _ready_capabilities(monkeypatch, cfg)
+    monkeypatch.setattr(ev, "_isolation_evidence", _unvalidated_isolation)
+    _forbid_runner(monkeypatch)
+    assert ev.main(["--model", cfg.model, "--tasks", ev.TASKS[0].task_id]) == 2
+
+
+def test_f01_ready_environment_reaches_the_schedule(monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = ev.load_pilot_config(PILOT)
+    _ready_capabilities(monkeypatch, cfg)
+    scheduled: list[object] = []
+
+    def fake_schedule(*args: object, **kwargs: object) -> ev.ScheduleOutcome:
+        scheduled.append((args, kwargs))
+        return ev.ScheduleOutcome()
+
+    monkeypatch.setattr(ev, "_execute_schedule", fake_schedule)
+    emitted: list[dict[str, object]] = []
+    monkeypatch.setattr(ev, "_emit", lambda payload, out: emitted.append(payload))
+    assert ev.main(["--pilot", str(PILOT)]) == 0
+    assert len(scheduled) == 1
+    assert emitted and emitted[0]["mode"] == "live"
+
+
+# -- F02: stop rules and aggregate qualification share one policy ------------
+
+
+def test_f02_unexercised_semantics_do_not_stop_a_bounded_pilot() -> None:
+    cfg = ev.load_pilot_config(PILOT)
+    unexercised = record(ev.TASKS[0].task_id, "native", token_semantics_verified=None)
+    assert ev._rule_stop_reason([unexercised], cfg) == ""
+
+
+def test_f02_unexercised_semantics_stop_outside_the_bounded_pilot() -> None:
+    cfg = dataclasses.replace(ev.load_pilot_config(PILOT), scope="full")
+    unexercised = record(ev.TASKS[0].task_id, "native", token_semantics_verified=None)
+    assert "token semantics" in ev._rule_stop_reason([unexercised], cfg).lower()
+
+
+def test_f02_contradicted_semantics_stop_the_pilot() -> None:
+    cfg = ev.load_pilot_config(PILOT)
+    contradicted = record(ev.TASKS[0].task_id, "native", token_semantics_verified=False)
+    assert "contradict" in ev._rule_stop_reason([contradicted], cfg).lower()
+
+
+def test_f02_missing_usage_stops_before_semantics() -> None:
+    cfg = ev.load_pilot_config(PILOT)
+    incomplete = record(
+        ev.TASKS[0].task_id,
+        "native",
+        tokens=None,
+        usage_complete=False,
+        token_semantics_verified=None,
+    )
+    assert ev._rule_stop_reason([incomplete], cfg) == "accounting unavailable"
+
+
+def test_f02_aggregate_qualification_matches_the_stop_policy() -> None:
+    cfg = ev.load_pilot_config(PILOT)
+    task_id = ev.TASKS[0].task_id
+    unexercised = [
+        record(task_id, "native", token_semantics_verified=None),
+        record(task_id, "asep", token_semantics_verified=None),
+    ]
+    # No stop inside the bounded pilot...
+    assert ev._rule_stop_reason(unexercised, cfg) == ""
+    # ...but no qualification either: unexercised is UNKNOWN, not OK.
+    report = ev.build_report(
+        unexercised,
+        model="m",
+        mode="live",
+        harness_version=str(ev.TOKEN_SEMANTICS_DOC["version"]),
+        pilot=cfg,
+    )
+    assert report["overall"]["predicates"]["token_semantics"] == "unknown"
+    assert report["overall"]["coverage_complete"] is False
+    assert report["overall"]["eligibility"] != "eligible"
     assert report["ac14"] == "EXPERIMENTAL"

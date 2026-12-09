@@ -894,6 +894,22 @@ def _per_workload_regressed(records: list[RunRecord]) -> bool:
     return any(asep < native for native, asep in _paired_rates(records).values())
 
 
+def _token_semantics_stop(records: list[RunRecord], config: PilotConfig) -> str:
+    """Contradiction always stops; unexercised only stops outside a pilot.
+
+    A zero-valued subset is consistent, not a contradiction. Inside the
+    explicitly authorized, bounded pilot it is tolerated so evidence can be
+    collected, but it stays UNKNOWN and can never qualify. Outside the pilot
+    an unexercised required semantics is itself a stop condition.
+    """
+    flags = [r.token_semantics_verified for r in records if not r.synthetic]
+    if any(flag is False for flag in flags):
+        return "token semantics contradicted"
+    if config.scope != "pilot" and any(flag is None for flag in flags):
+        return "token semantics unverified"
+    return ""
+
+
 def _rule_stop_reason(records: list[RunRecord], config: PilotConfig) -> str:
     live = [r for r in records if not r.synthetic]
     if config.require_complete_usage and any(not r.usage_complete for r in live):
@@ -902,10 +918,10 @@ def _rule_stop_reason(records: list[RunRecord], config: PilotConfig) -> str:
         r.arm_config_verified is False for r in live
     ):
         return "configuration mismatch"
-    if config.require_verified_token_semantics and any(
-        r.token_semantics_verified is not True for r in live
-    ):
-        return "unverified token semantics"
+    if config.require_verified_token_semantics:
+        semantics_stop = _token_semantics_stop(live, config)
+        if semantics_stop:
+            return semantics_stop
     if "correctness_regression" in config.stop_rules and _correctness_regressed(records):
         return "correctness regression"
     if "per_workload_regression" in config.stop_rules and _per_workload_regressed(records):
@@ -1237,6 +1253,94 @@ def pilot_readiness(
             ),
         },
     }
+
+
+def _offline_validation(pilot: PilotConfig, harness_version: str) -> tuple[bool, str]:
+    """Mandatory offline validation of the actual pilot schedule.
+
+    One implementation serves both the readiness report and the live gate so
+    a report can never say "passed" while execution uses a different policy.
+    """
+    selected = [t for t in TASKS if t.task_id in set(pilot.tasks)]
+    try:
+        records = _dry_run_records(seed=pilot.seed, tasks=selected, trials=pilot.trials)
+        report = build_report(
+            records,
+            model="dry-run-synthetic",
+            mode="dry-run",
+            harness_version=harness_version,
+            planned_pairs={(r.task_id, r.trial) for r in records},
+            seed=pilot.seed,
+            pilot=pilot,
+        )
+    except Exception as exc:  # noqa: BLE001 - a failed validation is reported, not hidden
+        return False, f"fail: {exc}"
+    return True, f"pass (ac14={report['ac14']})"
+
+
+def _pilot_readiness_now(pilot: PilotConfig, harness_version: str) -> dict[str, Any]:
+    """The single readiness policy used by reporting and execution."""
+    dry_ok, dry_state = _offline_validation(pilot, harness_version)
+    return pilot_readiness(
+        pilot,
+        harness_version=harness_version,
+        available_models=_available_models(),
+        opencode_available=harness_version != "opencode unavailable",
+        dry_run=dry_ok,
+        dry_run_detail=dry_state,
+    )
+
+
+def _live_gate(pilot: PilotConfig | None, harness_version: str) -> tuple[bool, str]:
+    """Authorize a live run: explicit operator consent plus readiness.
+
+    Authorization is required independently of readiness: a ready
+    environment is still not consent to spend model requests. Readiness is
+    required independently of authorization: consent does not make an
+    unvalidated environment or a failed offline validation safe to run.
+    """
+    if os.environ.get("ASEP_LIVE_EVAL") != "1":
+        return (
+            False,
+            "refusing live evaluation: set ASEP_LIVE_EVAL=1 (explicit authorization) "
+            "and --model / ASEP_EVAL_MODEL, or use --dry-run",
+        )
+    if pilot is not None:
+        readiness = _pilot_readiness_now(pilot, harness_version)
+        if readiness["pilot_state"] != "READY_FOR_AUTHORIZED_PILOT":
+            details = "; ".join(
+                f"{blocker['id']}: {blocker['detail']}"
+                for blocker in readiness["blockers"]
+                if blocker["id"] != "live_evaluation_not_authorized"
+            )
+            return (
+                False,
+                f"refusing live pilot ({readiness['pilot_state']})"
+                + (f": {details}" if details else ""),
+            )
+        return True, ""
+    # Ad-hoc live path: a subprocess in a temp dir is not isolation, so the
+    # same environment and offline-validation stages apply without a config.
+    isolation = _isolation_evidence()
+    if isolation.get("used") is not True or isolation.get("validated") is not True:
+        return (
+            False,
+            "refusing live evaluation: execution environment is not verified "
+            f"({isolation.get('facility')}: {isolation.get('basis')})",
+        )
+    if harness_version == "opencode unavailable":
+        return False, "refusing live evaluation: harness opencode is not available"
+    try:
+        records = _dry_run_records(seed=DEFAULT_SEED)
+        build_report(
+            records,
+            model="dry-run-synthetic",
+            mode="dry-run",
+            harness_version=harness_version,
+        )
+    except Exception as exc:  # noqa: BLE001 - a failed validation is reported, not hidden
+        return False, f"refusing live evaluation: offline validation failed: {exc}"
+    return True, ""
 
 
 # ---------------------------------------------------------------------------
@@ -2751,35 +2855,7 @@ def main(argv: list[str] | None = None) -> int:
         if pilot is None:
             print("--readiness-report requires --pilot", file=sys.stderr)
             return 2
-        available = _available_models()
-        selected = [t for t in TASKS if t.task_id in set(pilot.tasks)]
-        dry_ok: bool | None = None
-        dry_state = "not-run"
-        try:
-            dry_records = _dry_run_records(seed=pilot.seed, tasks=selected, trials=pilot.trials)
-            dry_report = build_report(
-                dry_records,
-                model="dry-run-synthetic",
-                mode="dry-run",
-                harness_version=version,
-                planned_pairs={(r.task_id, r.trial) for r in dry_records},
-                seed=pilot.seed,
-                pilot=pilot,
-            )
-            dry_ok = True
-            dry_state = f"pass (ac14={dry_report['ac14']})"
-        except Exception as exc:  # noqa: BLE001 - a failed validation is reported, not hidden
-            dry_ok = False
-            dry_state = f"fail: {exc}"
-        report = pilot_readiness(
-            pilot,
-            harness_version=version,
-            available_models=available,
-            opencode_available=version != "opencode unavailable",
-            dry_run=dry_ok,
-            dry_run_detail=dry_state,
-        )
-        _emit(report, args.out)
+        _emit(_pilot_readiness_now(pilot, version), args.out)
         return 0
 
     def resolve(name: str, cli: Any, configured: Any, fallback: Any) -> Any:
@@ -2847,22 +2923,16 @@ def main(argv: list[str] | None = None) -> int:
     if not model:
         print("refusing live evaluation: --model / ASEP_EVAL_MODEL required", file=sys.stderr)
         return 2
-    if pilot is not None:
-        problems = pilot_capability_problems(
-            pilot,
-            harness_version=version,
-            available_models=_available_models(),
-            opencode_available=version != "opencode unavailable",
+    allowed, denial = _live_gate(pilot, version)
+    if not allowed:
+        print(denial, file=sys.stderr)
+        return 2
+    if pilot is not None and args.out and args.out != pilot.out:
+        print(
+            f"refusing: live artifacts go to the configured destination {pilot.out}",
+            file=sys.stderr,
         )
-        if problems:
-            print("refusing live pilot:\n- " + "\n- ".join(problems), file=sys.stderr)
-            return 2
-        if args.out and args.out != pilot.out:
-            print(
-                f"refusing: live artifacts go to the configured destination {pilot.out}",
-                file=sys.stderr,
-            )
-            return 2
+        return 2
 
     fingerprint = _env_fingerprint(str(model), version, seed)
     interrupted = False

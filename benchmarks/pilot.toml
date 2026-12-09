@@ -4,7 +4,9 @@
 # them with ASEP_LIVE_EVAL=1. This file is the pilot plan, not a claim.
 
 kind = "asep-empirical-pilot"
-status = "ready-not-authorized"
+# Configured and validated is not ready to execute: the execution environment
+# (isolation) is unverified, so live execution stays blocked.
+status = "blocked-by-environment"
 # A pilot is a small sample, not a qualification of every supported workload.
 scope = "pilot"
 
@@ -39,6 +41,10 @@ isolation = "unknown"
 
 [accounting]
 require_complete_usage = true
+# Contradicted subset semantics abort the schedule. Consistent but
+# unexercised semantics (for example zero cache/reasoning tokens) are
+# tolerated only inside this bounded pilot: they stay UNKNOWN, never become
+# a qualified measurement, and AC-14 cannot qualify from them.
 require_verified_token_semantics = true
 require_matched_pairs = true
 require_oracle_intact = true
@@ -60,7 +66,8 @@ persist_token_semantics = true
 [commands]
 dry_run = "uv run python benchmarks/eval_paired.py --dry-run --pilot benchmarks/pilot.toml"
 readiness = "uv run python benchmarks/eval_paired.py --readiness-report --pilot benchmarks/pilot.toml --out benchmarks/results/pilot-readiness.json"
-# Only after explicit authorization:
+# Only after explicit authorization AND a READY_FOR_AUTHORIZED_PILOT
+# readiness state (validated isolation + passed offline validation).
 live = "ASEP_LIVE_EVAL=1 uv run python benchmarks/eval_paired.py --pilot benchmarks/pilot.toml"
 
 [stop_rules]
