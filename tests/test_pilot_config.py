@@ -56,6 +56,14 @@ def test_pilot_is_configured_and_not_authorized() -> None:
     assert config["budgets"]["max_total_tokens"] > 0
 
 
+def test_pilot_live_command_matches_enforced_acceptance() -> None:
+    config = load_config()
+    live = config["commands"]["live"]
+    assert "ASEP_LIVE_EVAL=1" in live
+    assert "ASEP_ACCEPT_SHARED_NETWORK=1" in live
+    assert "--pilot benchmarks/pilot.toml" in live
+
+
 def test_pilot_dry_run_command_works(capsys) -> None:  # type: ignore[no-untyped-def]
     assert ev.main(["--dry-run"]) == 0
     out = capsys.readouterr().out

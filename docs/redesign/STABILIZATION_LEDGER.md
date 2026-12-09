@@ -427,3 +427,42 @@ overshoot by one run). Schedule: 3 trials × 4 tasks = 12 matched pairs /
 24 runs, seed 20261208.
 
 Verdict: **READY_FOR_AUTHORIZED_PILOT**. AC-14 remains **EXPERIMENTAL**.
+
+## Final execution acceptance (2026-12-09, baseline `4a604d2`)
+
+| ID | Status | Root cause / scope | Fix | Regression evidence |
+|---|---|---|---|---|
+| S08 | RESOLVED | The configured pilot enforced mandatory runtime acceptance through readiness, but the ad-hoc live path checked isolation and offline validation only. Runtime evidence also had no identity at the evidence object level, so stale results could not be distinguished, and the report conflated an offline bridge fixture with plugin loading and a model-driven callback | One `_runtime_acceptance_now()` policy is shared by the pilot readiness report and both live paths. `RuntimeEvidence` carries the policy signature it was collected under; missing, failed, skipped, empty or stale evidence blocks execution. Readiness classifies the offline bridge fixture, OpenCode plugin loading and the model-driven callback separately, with the callback explicitly UNKNOWN until an authorized pilot. `pilot.toml` now documents both required environment acceptances and the mandatory runtime stage | Ad-hoc runtime failure: RED (`model runner was invoked`), GREEN after the gate. Stale signature: RED (runner invoked), GREEN after signature binding. Evidence identity: RED (`dict` has no `signature`), GREEN after `RuntimeEvidence`. Classification: RED (`KeyError: classification`), GREEN with `model_driven_callback=unknown`. Live command: RED (missing shared-network acceptance), GREEN after the config update. Skipped probe and pilot-path runtime failure are regression guards over the same shared predicate |
+
+### Runtime evidence classes
+
+| Class | Evidence | State |
+|---|---|---|
+| Offline bridge fixture | `_runtime_bridge`: installed bridge code with a stand-in harness context | **verified** (8/8 probes on this host) |
+| Actual OpenCode plugin loading | `_runtime_arm_separation`: real harness loads the ASEP plugin in the ASEP arm only | **verified** |
+| Actual model-driven callback | A model turn invoking the bridge during the authorized pilot | **UNKNOWN**; no mock harness is counted |
+
+### Gates (actuals)
+
+- `uv sync --locked` → 0; `ruff check .` → 0; `ruff format --check .` → 0
+  (74 files); `mypy --strict src/asep` → 0 (16 files).
+- `pytest -q` → 0, **460 collected, all passed**.
+- `pip-audit` → 0; `uv build` → 0 (sdist + wheel).
+- Pilot dry run → 0, scope `pilot`, 12 planned pairs / 24 runs,
+  `ac14=EXPERIMENTAL`.
+- Readiness report → 0, `pilot_state=READY_FOR_AUTHORIZED_PILOT`,
+  `runtime=validated`; classification `offline_bridge_fixture=verified`,
+  `opencode_plugin_loading=verified`, `model_driven_callback=unknown`; only
+  blocker `live_evaluation_not_authorized`.
+
+### Authorized pilot command and limits
+
+`ASEP_LIVE_EVAL=1 ASEP_ACCEPT_SHARED_NETWORK=1 uv run python benchmarks/eval_paired.py --pilot benchmarks/pilot.toml`
+
+Limits: 280 s per run (hard), 36 trials (hard), 7,200 s wall (hard between
+runs, overshoot up to one timeout), 2,000,000 tokens (soft threshold,
+overshoot by one run). Schedule: 3 trials × 4 tasks = 12 matched pairs /
+24 runs, seed 20261208. The command documents authorization; it does not
+grant it by default, and both environment variables remain operator actions.
+
+Verdict: **READY_FOR_AUTHORIZED_PILOT**. AC-14 remains **EXPERIMENTAL**.

@@ -1078,6 +1078,29 @@ def _repository_fingerprint(root: Path) -> dict[str, Any]:
     }
 
 
+def _runtime_classification(
+    runtime: dict[str, bool | None] | None,
+) -> dict[str, str]:
+    """What each runtime probe actually establishes, never more.
+
+    The offline bridge fixture exercises bridge code with a stand-in harness
+    context. Real plugin loading is separate. Neither proves that OpenCode
+    invoked the bridge during a model-driven callback; only an authorized live
+    run can establish that.
+    """
+    probes = runtime or {}
+
+    def state(name: str) -> str:
+        value = probes.get(name)
+        return "verified" if value is True else ("failed" if value is False else "unknown")
+
+    return {
+        "offline_bridge_fixture": state("bridge_operation"),
+        "opencode_plugin_loading": state("arm_separation"),
+        "model_driven_callback": "unknown",
+    }
+
+
 def pilot_readiness(
     config: PilotConfig,
     *,
@@ -1268,7 +1291,11 @@ def pilot_readiness(
                 "state": "verified" if isolation_verified else "unverified",
                 "isolation": isolation,
             },
-            "runtime": {"state": runtime_state, "probes": runtime or {}},
+            "runtime": {
+                "state": runtime_state,
+                "probes": runtime or {},
+                "classification": _runtime_classification(runtime),
+            },
             "dry_run": {"state": dry_state, "detail": dry_run_detail},
             "authorized_pilot": {
                 "state": "ready" if ready else "blocked",
@@ -1335,10 +1362,34 @@ def _offline_validation(pilot: PilotConfig, harness_version: str) -> tuple[bool,
     return True, f"pass (ac14={report['ac14']})"
 
 
+def _runtime_acceptance_now() -> tuple[dict[str, bool | None] | None, str]:
+    """Mandatory runtime acceptance for the effective execution configuration.
+
+    Evidence is requested under the current sandbox/runtime signature, so a
+    cached result from a different configuration is never reused. None means
+    the probes could not be evaluated here; it is never treated as PASS.
+    """
+    if not shutil.which("bwrap"):
+        return None, "runtime probes were not evaluated: bubblewrap is unavailable"
+    signature = _sandbox_signature()
+    runtime = _cached_runtime_validation(signature)
+    evidence_signature = getattr(runtime, "signature", signature)
+    if evidence_signature != signature:
+        stale = dict(runtime)
+        stale["stale_runtime_evidence"] = False
+        return stale, "runtime evidence does not match the effective execution configuration"
+    if not runtime:
+        return runtime or {}, "mandatory runtime probes are missing"
+    unproven = sorted(name for name, ok in runtime.items() if ok is not True)
+    if unproven:
+        return runtime, "mandatory runtime probes did not all pass: " + ", ".join(unproven)
+    return runtime, ""
+
+
 def _pilot_readiness_now(pilot: PilotConfig, harness_version: str) -> dict[str, Any]:
     """The single readiness policy used by reporting and execution."""
     dry_ok, dry_state = _offline_validation(pilot, harness_version)
-    runtime = _cached_runtime_validation(_sandbox_signature()) if shutil.which("bwrap") else None
+    runtime, _ = _runtime_acceptance_now()
     return pilot_readiness(
         pilot,
         harness_version=harness_version,
@@ -1405,6 +1456,9 @@ def _live_gate(pilot: PilotConfig | None, harness_version: str) -> tuple[bool, s
             "refusing live evaluation: shared network access remains an isolation "
             "limitation; set ASEP_ACCEPT_SHARED_NETWORK=1 to accept it",
         )
+    _, runtime_detail = _runtime_acceptance_now()
+    if runtime_detail:
+        return False, f"refusing live evaluation: {runtime_detail}"
     if harness_version == "opencode unavailable":
         return False, "refusing live evaluation: harness opencode is not available"
     try:
@@ -2035,6 +2089,12 @@ console.log(JSON.stringify({
 
 
 def _runtime_bridge(root: Path, home: Path) -> bool | None:
+    """Offline bridge fixture: installed bridge code with a stand-in context.
+
+    This verifies the bridge transform and its recovery plumbing inside the
+    sandbox. It does not load the plugin in OpenCode and does not exercise a
+    model-driven callback; those are separate evidence classes.
+    """
     bun = shutil.which("bun")
     if not bun:
         return None
@@ -2076,6 +2136,12 @@ def _runtime_bridge(root: Path, home: Path) -> bool | None:
 
 
 def _runtime_arm_separation(root: Path, home: Path) -> bool | None:
+    """Actual OpenCode plugin loading, not a model-driven callback.
+
+    The real harness loads the project plugin in the ASEP arm and not in the
+    native arm. Loading establishes registration, not that a model call
+    invokes the bridge.
+    """
     opencode = shutil.which("opencode")
     if not opencode:
         return None
@@ -2228,11 +2294,20 @@ print("recovery-ok")
     return proc.returncode == 0 and "recovery-ok" in proc.stdout
 
 
+class RuntimeEvidence(dict[str, bool | None]):
+    """Runtime probe results bound to the policy they were collected under."""
+
+    signature: tuple[str, ...]
+
+    def __init__(self, probes: dict[str, bool | None], *, signature: tuple[str, ...]) -> None:
+        super().__init__(probes)
+        self.signature = signature
+
+
 @lru_cache(maxsize=8)
-def _cached_runtime_validation(signature: tuple[str, ...]) -> dict[str, bool | None]:
+def _cached_runtime_validation(signature: tuple[str, ...]) -> RuntimeEvidence:
     # The signature is the cache key: a changed runtime policy revalidates.
-    _ = signature
-    return _runtime_evidence()
+    return RuntimeEvidence(_runtime_evidence(), signature=signature)
 
 
 def _fixture_hash(root: Path) -> str:

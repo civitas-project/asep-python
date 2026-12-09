@@ -1,7 +1,10 @@
 # ASEP empirical pilot configuration (small, reproducible).
 #
 # No live model calls are made unless the operator explicitly authorizes
-# them with ASEP_LIVE_EVAL=1. This file is the pilot plan, not a claim.
+# them with ASEP_LIVE_EVAL=1. Because network egress is shared (bubblewrap
+# cannot filter it), live execution also requires the separate explicit
+# acceptance ASEP_ACCEPT_SHARED_NETWORK=1. This file is the pilot plan, not a
+# claim.
 
 kind = "asep-empirical-pilot"
 # Configured, validated and isolation-verified on the pilot host; live
@@ -71,9 +74,11 @@ persist_token_semantics = true
 [commands]
 dry_run = "uv run python benchmarks/eval_paired.py --dry-run --pilot benchmarks/pilot.toml"
 readiness = "uv run python benchmarks/eval_paired.py --readiness-report --pilot benchmarks/pilot.toml --out benchmarks/results/pilot-readiness.json"
-# Only after explicit authorization AND a READY_FOR_AUTHORIZED_PILOT
-# readiness state (validated isolation + passed offline validation).
-live = "ASEP_LIVE_EVAL=1 uv run python benchmarks/eval_paired.py --pilot benchmarks/pilot.toml"
+# Only after explicit authorization, shared-network acceptance, and a
+# READY_FOR_AUTHORIZED_PILOT readiness state: validated isolation, passed
+# offline validation, and all mandatory runtime probes validated against the
+# effective execution configuration. Model and harness stay pinned.
+live = "ASEP_LIVE_EVAL=1 ASEP_ACCEPT_SHARED_NETWORK=1 uv run python benchmarks/eval_paired.py --pilot benchmarks/pilot.toml"
 
 [stop_rules]
 # A pilot is not a qualification. Stop and report; never rerun until the

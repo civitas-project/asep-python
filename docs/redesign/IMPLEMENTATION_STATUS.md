@@ -350,3 +350,26 @@ isolation.
   authorized pilot ready, empirical qualification not-qualified; only
   blocker `live_evaluation_not_authorized`.
 - AC-14 remains **EXPERIMENTAL**.
+
+## Final execution acceptance (2026-12-09, baseline `4a604d2`)
+
+The ad-hoc live path now uses the same mandatory runtime acceptance as the
+configured pilot. Runtime evidence carries the policy signature it was
+collected under, so missing, failed, skipped, empty or stale evidence blocks
+execution. Explicit model authorization (`ASEP_LIVE_EVAL=1`) and shared-network
+acceptance (`ASEP_ACCEPT_SHARED_NETWORK=1`) remain independent operator
+actions.
+
+Runtime evidence is classified without conflation: the offline bridge fixture
+and actual OpenCode plugin loading are verified; a model-driven callback is
+**UNKNOWN** until the authorized pilot. No mock harness is counted.
+
+- Focused RED→GREEN: ad-hoc runtime failure, stale signature, evidence
+  identity, classification, and the documented live command.
+- Gates: locked sync 0; ruff check/format 0 (74 files); mypy strict 0
+  (16 files); **460 collected, all passed**; `pip-audit` 0; `uv build` 0.
+- Readiness report: `READY_FOR_AUTHORIZED_PILOT`, runtime validated, only
+  blocker `live_evaluation_not_authorized`.
+- Live command:
+  `ASEP_LIVE_EVAL=1 ASEP_ACCEPT_SHARED_NETWORK=1 uv run python benchmarks/eval_paired.py --pilot benchmarks/pilot.toml`
+- AC-14 remains **EXPERIMENTAL**.

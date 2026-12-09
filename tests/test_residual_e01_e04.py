@@ -931,6 +931,57 @@ def test_f01_adhoc_live_path_is_gated_too(monkeypatch: pytest.MonkeyPatch) -> No
     assert ev.main(["--model", cfg.model, "--tasks", ev.TASKS[0].task_id]) == 2
 
 
+def test_f01_pilot_live_path_rejects_runtime_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = ev.load_pilot_config(PILOT)
+    _ready_capabilities(monkeypatch, cfg)
+    monkeypatch.setattr(ev, "_cached_runtime_validation", lambda signature: {"probe": False})
+    _forbid_runner(monkeypatch)
+    assert ev.main(["--pilot", str(PILOT)]) == 2
+
+
+def test_f01_adhoc_live_path_requires_runtime_acceptance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = ev.load_pilot_config(PILOT)
+    _ready_capabilities(monkeypatch, cfg)
+    monkeypatch.setattr(ev, "_cached_runtime_validation", lambda signature: {"probe": False})
+    _forbid_runner(monkeypatch)
+    assert ev.main(["--model", cfg.model, "--tasks", ev.TASKS[0].task_id]) == 2
+
+
+def test_f01_adhoc_live_path_rejects_skipped_runtime_probe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = ev.load_pilot_config(PILOT)
+    _ready_capabilities(monkeypatch, cfg)
+    monkeypatch.setattr(ev, "_cached_runtime_validation", lambda signature: {"probe": None})
+    _forbid_runner(monkeypatch)
+    assert ev.main(["--model", cfg.model, "--tasks", ev.TASKS[0].task_id]) == 2
+
+
+def test_f01_adhoc_live_path_rejects_stale_runtime_evidence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = ev.load_pilot_config(PILOT)
+    _ready_capabilities(monkeypatch, cfg)
+
+    class StaleEvidence(dict):
+        signature = ("previous-execution-configuration",)
+
+    requested: list[tuple[str, ...]] = []
+
+    def cached(signature: tuple[str, ...]) -> dict:
+        requested.append(signature)
+        return StaleEvidence(probe=True)
+
+    monkeypatch.setattr(ev, "_cached_runtime_validation", cached)
+    _forbid_runner(monkeypatch)
+    assert ev.main(["--model", cfg.model, "--tasks", ev.TASKS[0].task_id]) == 2
+    assert requested == [ev._sandbox_signature()]
+
+
 def test_f01_ready_environment_reaches_the_schedule(monkeypatch: pytest.MonkeyPatch) -> None:
     cfg = ev.load_pilot_config(PILOT)
     _ready_capabilities(monkeypatch, cfg)

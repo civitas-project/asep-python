@@ -328,6 +328,25 @@ def test_s07_runtime_validation_cache_is_keyed_by_policy(
     assert len(calls) == 2
 
 
+def test_s07_runtime_evidence_classes_are_not_conflated() -> None:
+    report = _ready_report({"bridge_operation": True, "arm_separation": True})
+    classification = report["stages"]["runtime"]["classification"]
+    # The offline fixture and real plugin loading are verified, but neither
+    # proves that the harness invoked the bridge during a model-driven run.
+    assert classification["offline_bridge_fixture"] == "verified"
+    assert classification["opencode_plugin_loading"] == "verified"
+    assert classification["model_driven_callback"] == "unknown"
+
+
+def test_s07_runtime_evidence_is_bound_to_its_policy_signature(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(ev, "_runtime_evidence", lambda: {"probe": True})
+    ev._cached_runtime_validation.cache_clear()
+    evidence = ev._cached_runtime_validation(("test-policy",))
+    assert evidence.signature == ("test-policy",)
+
+
 def test_s07_shared_network_requires_operator_acceptance(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

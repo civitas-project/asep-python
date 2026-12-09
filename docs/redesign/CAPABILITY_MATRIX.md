@@ -99,7 +99,7 @@ Config location (workspace): `.agents/hooks.json`.
 | Sandbox guarantees (probes) | **VALIDATED** | host home and `/tmp` hidden, host read-only, workspace writable, credentials allowlisted, pid namespace isolated, harness executes |
 | Runtime smoke (inside sandbox) | **PASS** | Harness version, Python packages, ASEP CLI (`index`/`context`/`filter-output`/`status`), exact recovery (historical `stale` explicit), bridge load in the ASEP arm only |
 | Network egress | **SHARED (limitation)** | Bubblewrap alone cannot filter egress; no approved proxy exists. `complete=false`; no complete security isolation is claimed |
-| Empirical readiness | **READY_FOR_AUTHORIZED_PILOT** | Execution environment verified; live evaluation still requires `ASEP_LIVE_EVAL=1` |
+| Empirical readiness | **READY_FOR_AUTHORIZED_PILOT** | Execution environment verified; live evaluation still requires `ASEP_LIVE_EVAL=1` and `ASEP_ACCEPT_SHARED_NETWORK=1` |
 
 ## Runtime equivalence and acceptance (S06–S07)
 
@@ -107,8 +107,10 @@ Config location (workspace): `.agents/hooks.json`.
 |---|---|---|
 | Smoke vs live environment | EQUIVALENT | Same mounts/env policy: no repository bind, no source-tree `PYTHONPATH`; absolute interpreter paths preserved; editable package and interpreter root read-only |
 | Runtime probes | **MANDATORY, VALIDATED** | `harness_version`, `python_runtime`, `asep_cli`, `context_delivery`, `tool_filter`, `recovery`, `bridge_operation`, `arm_separation` all true |
-| Bridge operation | **VERIFIED** | The installed project bridge transforms a tool result (`asep-filtered:`) and preserves the failure; plugin loading alone is not counted |
-| Arm separation | **VERIFIED** | ASEP plugin loads in the ASEP arm only; native arm has no ASEP plugin |
-| Validation identity | BOUND | Signature includes binary, mounts, interpreter/version, harness, Bun, env allowlist and passthrough policy; cache is keyed by it |
-| Skipped probes | **NEVER PASS** | A `None`/skipped runtime probe blocks readiness as `runtime_unvalidated` |
+| Offline bridge fixture | **VERIFIED** | The installed bridge code transforms a tool result (`asep-filtered:`) and preserves the failure under a stand-in harness context. This is not plugin loading and not a model-driven callback |
+| OpenCode plugin loading | **VERIFIED** | The real harness loads the ASEP project plugin in the ASEP arm only; the native arm has none. Loading does not prove a callback ran |
+| Model-driven callback | **UNKNOWN** | Only an authorized live pilot can establish that a model turn invokes the bridge. No mock harness is counted as evidence |
+| Validation identity | BOUND | Signature includes binary, mounts, interpreter/version, harness, Bun, env allowlist and passthrough policy; runtime evidence carries its signature and stale evidence is rejected |
+| Skipped probes | **NEVER PASS** | A `None`/skipped runtime probe blocks readiness and both live paths as `runtime_unvalidated` |
+| Live gate parity | **ENFORCED** | Configured pilot and ad-hoc live execution use the same runtime acceptance; rejected execution never invokes the model runner |
 | Shared network | **LIMITATION, ACCEPTED EXPLICITLY** | `ASEP_ACCEPT_SHARED_NETWORK=1` is required in addition to `ASEP_LIVE_EVAL=1`; `complete=false` |
