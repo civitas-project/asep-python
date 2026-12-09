@@ -74,3 +74,15 @@ Config location (workspace): `.agents/hooks.json`.
 | Execution isolation | **UNKNOWN** | A subprocess, temp dir and timeout bound resources but share the user account, filesystem and network; this is not a security sandbox and the security predicate is never inferred from it |
 | Provider token semantics | recorded per report | `token_semantics` in the JSON report names the harness version and the validated subset relationships |
 | Empirical token savings | **EXPERIMENTAL** | No authorized live multi-trial evaluation with demonstrated isolation; AC-14 cannot qualify |
+
+## Qualification-readiness evidence (D01–D05)
+
+| Evidence | State | Notes |
+|---|---|---|
+| Generation-consistent retrieval | established | Snapshot, FTS coverage validation and MATCH share one read transaction; a mismatch uses exhaustive authorized retrieval instead of silently omitting candidates |
+| Recoverable blob reclamation | established | Durable pending queue + bounded reconciliation; interruption/restart, repeated purge and concurrent retain are tested |
+| Uncertainty estimates the primary objective | established | Stratified paired bootstrap of attributable tokens / accepted tasks; mean per-pair saving is descriptive only |
+| Provider token semantics | evidence-gated | Validated only from a known harness version and exercised subset fields; otherwise totals stay unavailable |
+| Execution isolation | **UNKNOWN** | bubblewrap 0.13.1 is available on this host but not validated for live model runs; a temp dir plus timeout is not isolation |
+| Empirical pilot | **READY, NOT AUTHORIZED** | `benchmarks/pilot.toml`; no live calls made |
+| Empirical token savings | **EXPERIMENTAL** | AC-14 cannot qualify without authorized, isolated, complete-accounting evidence |

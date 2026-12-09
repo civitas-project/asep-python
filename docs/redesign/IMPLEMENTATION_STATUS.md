@@ -198,3 +198,43 @@ rendering/tie-break mutants, many equivalent).
 Qualifications: deterministic correctness **QUALIFIED**; live harness
 compatibility **PARTIAL**; empirical token efficiency **NOT QUALIFIED**
 (AC-14 EXPERIMENTAL). No commit/push.
+
+## Qualification readiness (2026-12-09, directive baseline `f6d0db2`)
+
+Full audit trail: `docs/redesign/STABILIZATION_LEDGER.md` (D01–D05
+addendum).
+
+- **D01** context snapshot acquisition, FTS coverage validation and FTS
+  narrowing are bound to one generation inside a single read transaction;
+  a mismatch falls back to authorized exhaustive retrieval. Backfill plans
+  read generation and uncovered sources from one snapshot.
+- **D02** blob reclamation is recoverable: a durable pending-deletion
+  queue, bounded directory reconciliation for untracked managed files, and
+  per-digest reference rechecks under the write lock. Counts separate
+  reclaimed bytes from pending cleanup.
+- **D03** the paired bootstrap now estimates the primary objective
+  (attributable tokens / accepted completed tasks) with workload-stratified
+  pair resampling; mean per-pair percentage saving is descriptive only.
+- **D04** interrupted bytes are preserved, stream completeness gates usage
+  completeness, token semantics require a known harness version plus
+  exercised subset evidence, configuration equivalence is recorded, and
+  runtime capability is evidence. Isolation remains **UNKNOWN**: bwrap is
+  available but not validated or used.
+- **D05** optimization evidence is per mechanism (`verified`,
+  `bypass_intentional`, `unavailable`, `failure`, `unknown`). A correct
+  bypass is not a failure, and one mechanism never generalizes to the
+  architecture.
+
+Pilot: `benchmarks/pilot.toml` (pinned harness v2.4.5, explicit free model,
+3 trials x 4 workloads, budgets, complete-usage accounting, machine-readable
+artifacts). **No live model calls were authorized or made.**
+
+Final gates: locked sync 0; ruff check/format 0 (71 files); mypy strict 0
+(16 files); actionlint 0; **381 passed**, branch coverage 79%;
+`pip-audit` 0; `uv build` 0; Python 3.14.10 wheel venv full suite + CLI
+smoke pass; Bun 1.4.5 bridge fixtures 6/6; paired-eval dry run 0 with AC-14
+EXPERIMENTAL. Same-host targeted A/B: no material runtime regression.
+
+Qualifications: deterministic verification **QUALIFIED**; live
+compatibility **PARTIAL**; empirical readiness **READY, NOT AUTHORIZED**;
+demonstrated token efficiency **NONE** (AC-14 EXPERIMENTAL).

@@ -49,9 +49,14 @@ def record(
         env_fingerprint=fingerprint,
         fixture_hash=task_id,
         usage_complete=usage_complete and tokens is not None,
+        arm_config="asep-plugin" if arm == "asep" else "baseline",
         isolated=isolated,
         oracle_intact=True,
-        optimization_exercised=optimization if arm == "asep" else None,
+        optimization_evidence=(
+            ("tool_output_reduction", "verified" if optimization else "failure"),
+        )
+        if arm == "asep"
+        else (),
     )
 
 
@@ -214,12 +219,13 @@ def test_c06_per_workload_regression_separate_from_aggregate() -> None:
 
 def test_c06_positive_point_estimate_needs_uncertainty() -> None:
     mixed = []
-    savings = [900, 1100, 900, 1100, 900]
+    savings = [900, 1100, 900, 1100, 900, 900]
     for task, asep_tokens in zip(ev.TASKS, savings, strict=True):
         mixed.append(record(task.task_id, "native", tokens=1000))
         mixed.append(record(task.task_id, "asep", tokens=asep_tokens))
     ci = ev._paired_saving_ci(mixed, seed=1)
-    assert ci is not None and ci[0] <= 0
+    # One pair per workload stratum cannot estimate within-stratum variance.
+    assert ci is None
     report = ev.build_report(
         mixed, model="m", mode="live", harness_version="v", planned_pairs=planned(mixed)
     )
@@ -232,7 +238,7 @@ def test_c06_optimization_exercised_is_evidence_not_default() -> None:
     records = full_records()
     for r in records:
         if r.arm == "asep":
-            r.optimization_exercised = False
+            r.optimization_evidence = (("tool_output_reduction", "failure"),)
     report = ev.build_report(
         records, model="m", mode="live", harness_version="v", planned_pairs=planned(records)
     )

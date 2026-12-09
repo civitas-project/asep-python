@@ -186,3 +186,36 @@ fixes all 30 pass, and the full suite is green (below). No commit/push.
 - Empirical token efficiency: **NOT QUALIFIED** (AC-14 EXPERIMENTAL;
   isolation is UNKNOWN and no authorized live evaluation exists).
 - Remote CI: **not claimed** until the pushed workflow actually passes.
+
+## Qualification-readiness addendum (2026-12-09, directive baseline `f6d0db2`)
+
+Sequential D01–D05. The new regression files were also run against a clean
+worktree at `f6d0db2` to record RED evidence: **25 failed / 6 passed**
+(D01 2/2 failed, D02 4/6, D03 5/5, D04 7/7, D05 7/7). After the fixes all
+pass and the full suite is green. No commit/push.
+
+| ID | Severity | Status | Root cause | Reproduction test | Fix | Verification evidence |
+|---|---|---|---|---|---|---|
+| D01 | High | RESOLVED | The context snapshot's generation was not passed to FTS narrowing; coverage validation and the MATCH query were separate autocommit statements; the backfill plan read generation and uncovered sources in separate calls, so each could observe a different publication | `test_residual_d01.py` (2 tests, 2 RED at baseline) | `fts_search_refs(expected_generation=...)` validates coverage and retrieves inside ONE `BEGIN` read transaction; a generation mismatch returns None (authorized exhaustive scan fallback); `fts_backfill_plan()` returns generation and uncovered sources from one snapshot; `build_context` binds narrowing to the snapshot generation | racing publication between snapshot and narrowing still surfaces the file from authorized bytes; publication between coverage check and MATCH still returns the pre-publish row; B04/C03 suites GREEN; trigram FTS retained |
+| D02 | High | RESOLVED | After the retention commit, unlinks were best-effort with no durable record; blob files left by an interrupted publication were undiscoverable; the count claimed reclamation even when unlink failed | `test_residual_d02.py` (6 tests, 4 RED at baseline) | `pending_blob_deletions` queue written in the retention transaction; bounded dirfd reconciliation finds managed files with no association under the write lock; each unlink rechecks references under the lock; counts separate reclaimed (`blobs`) from `pending_blobs`; unsafe/failed cleanup stays queued | interruption + restart reclaims; repeated purge is idempotent; untracked orphan reclaimed; valid association untouched; shared bytes wait for the last association; bounded reconciliation is resumable; B05/B06/C04 suites GREEN |
+| D03 | High | RESOLVED | The bootstrap resampled mean per-pair percentage savings (a secondary metric), ignored failed attempts and differing accepted counts, and singleton strata produced a zero-width interval that could declare a point estimate significant | `test_residual_d03.py` (5 tests, 5 RED at baseline) | stratified paired bootstrap of the primary objective: total attributable tokens (failed attempts included) / accepted completed tasks per arm, then relative difference; both arms of a sampled pair move together; zero accepted tasks makes a sample undefined; requires >=2 pairs per stratum; mean per-pair saving is reported as descriptive only | heterogeneous costs + differing success: mean pair saving +15% while the objective CI lower bound is <=0; incomplete usage -> unavailable; zero accepted tasks -> explicit undefined; insufficient samples and singleton strata -> no interval; no significance from a positive point estimate |
+| D04 | High | RESOLVED (harness); isolation stays UNKNOWN | Timeout output was discarded when bytes; malformed/truncated lines were silently dropped; usage completeness was not tied to stream completeness; token semantics were asserted without versioned evidence; configuration equivalence and runtime capability were not recorded; isolation was implied by a subprocess | `test_residual_d04.py` (7 tests, 7 RED at baseline) | `parse_opencode_stream` keeps truncated/malformed evidence; interrupted bytes are decoded and parsed; `stream_complete` is recorded and gates `usage_complete`; `validate_token_semantics` requires a known harness version plus exercised subset fields; per-run `arm_config` and pair equivalence; runtime block records harness/python/platform and bubblewrap availability with `used=false` | bytes timeout preserves the observed event; truncated vs complete stream; partial usage unavailable but non-zero; unversioned or violating semantics rejected; unverified semantics blocks coverage and AC-14; configuration mismatch recorded; bwrap 0.13.1 present but not claimed as isolation |
+| D05 | High | RESOLVED (evaluation); AC-14 stays EXPERIMENTAL | Optimization evidence was one boolean requiring every ASEP run to transform output; a correct bypass, unavailability, failure and unknown evidence were indistinguishable; one mechanism's result was generalized to the architecture | `test_residual_d05.py` (7 tests, 7 RED at baseline) | per-mechanism `optimization_evidence` states (`verified`, `bypass_intentional`, `unavailable`, `failure`, `unknown`) from recorded decisions (`ASEP_EVAL_RECORD_DECISIONS=1`, no output change on failure); context compilation recorded as its own mechanism; tasks declare targets and bypass workloads; the predicate requires each applicable task's targets to be verified, accepts bypass workloads, treats unavailable/unknown as missing evidence and only failure as violated | correct bypass is not a failure; dropping context-compilation evidence prevents generalization; unavailable is not failure; a real failure blocks; recorded bypass/transform/recovery/context decisions classify correctly |
+
+### Final gates (actuals)
+
+- `uv sync --locked` → 0; `ruff check .` → 0; `ruff format --check .` → 0 (71 files); `mypy --strict src/asep` → 0 (16 files); `actionlint` → 0 (temporary Go install, workflow unchanged since C01).
+- `pytest --cov=asep --cov-branch` → **381 passed**, branch coverage **79%**.
+- `pip-audit` → 0 (clean; `asep` itself is not on PyPI, expected skip).
+- `uv build` → 0; wheel installed in a clean Python 3.14.10 venv → full suite + CLI smoke pass; Bun 1.4.5 bridge fixtures 6/6.
+- Paired-evaluation dry run → 0, `ac14=EXPERIMENTAL`, blockers
+  `[synthetic_data, pilot_scale_sample, missing_hard_constraint_evidence, uncertain_saving]`.
+- Same-host targeted A/B (loaded host, medians noisy; minima shown): index warm 54.7 vs 55.8 ms, anchor 108.2 vs 113.1 ms, lexical 137.0 vs 130.9 ms baseline. No material regression; absolute numbers are not used for claims.
+- Pilot configuration: `benchmarks/pilot.toml` (pinned harness v2.4.5, explicit free model, 3 trials x 4 tasks, budgets, accounting, artifacts). Live calls NOT authorized and NOT run.
+
+### Qualifications after D closure
+
+- Deterministic verification: **QUALIFIED** (381 tests, strict gates, targeted A/B).
+- Live compatibility: **PARTIAL** (live Claude/Antigravity probes still unavailable here).
+- Empirical readiness: **READY, NOT AUTHORIZED** (pilot config prepared; isolation UNKNOWN; token semantics must be verified from live versioned events).
+- Demonstrated token efficiency: **NONE** (AC-14 remains EXPERIMENTAL; the n=1 pilot was inconclusive).

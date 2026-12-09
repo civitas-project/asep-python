@@ -64,13 +64,19 @@ def test_c04_interrupted_gc_leaves_reusable_orphan(tmp_path: Path, monkeypatch) 
     data = b"orphaned-but-intact-bytes"
     digest = store.put_blob(data, ref_id="old", relpath="a.py", expires_at=100.0)
     # Simulate a crash after the retention commit, before the unlink.
-    monkeypatch.setattr(WorkspaceStore, "_unlink_orphan_blob", lambda self, d: None)
+    monkeypatch.setattr(WorkspaceStore, "_unlink_orphan_blob", lambda self, d: "pending")
     counts = store.purge_expired(now=200.0, checkpoint_cutoff=0.0)
-    assert counts["blobs"] == 1
+    assert counts["blobs"] == 0
+    assert counts["pending_blobs"] == 1  # cleanup stays visible
     assert store.blob_has_valid_association(digest, now=0.0) is False
     assert store.get_blob(digest) == data  # orphan file still intact
     # A later retain verifies and reuses it; recovery is established again.
     store.put_blob(data, ref_id="new", relpath="b.py", expires_at=10_000.0)
+    assert store.get_blob(digest) == data
+    # The queued deletion is resolved by the next purge, without unlinking.
+    monkeypatch.undo()
+    counts = store.purge_expired(now=200.0, checkpoint_cutoff=0.0)
+    assert counts["pending_blobs"] == 0
     assert store.get_blob(digest) == data
 
 

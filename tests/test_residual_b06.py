@@ -91,7 +91,8 @@ def test_b06_symlinked_blob_file_not_unlinked_by_purge(tmp_path: Path) -> None:
     path.unlink()
     path.symlink_to(victim)
     counts = store.purge_expired(now=200.0, checkpoint_cutoff=0.0)
-    assert counts["blobs"] == 1  # row removed; symlink itself never followed
+    assert counts["blobs"] == 0  # symlink is never followed or counted as reclaimed
+    assert counts["pending_blobs"] == 1  # unsafe cleanup stays visible
     assert victim.read_text() == "VICTIM"
 
 

@@ -88,6 +88,13 @@ def _record(
     fixture: str = "fx",
     **kw: object,
 ) -> ev.RunRecord:
+    task = next((t for t in ev.TASKS if t.task_id == task_id), None)
+    if arm != "asep" or task is None:
+        optimization_evidence: tuple[tuple[str, str], ...] = ()
+    elif task.expect_bypass:
+        optimization_evidence = (("tool_output_reduction", "bypass_intentional"),)
+    else:
+        optimization_evidence = tuple((target, "verified") for target in task.optimization_targets)
     return ev.RunRecord(
         task_id=task_id,
         arm=arm,
@@ -101,9 +108,11 @@ def _record(
         env_fingerprint=fingerprint,
         fixture_hash=fixture,
         usage_complete=tokens is not None,
+        token_semantics_verified=True if tokens is not None else None,
+        arm_config="asep-plugin" if arm == "asep" else "baseline",
         isolated=True,
         oracle_intact=True,
-        optimization_exercised=True if arm == "asep" else None,
+        optimization_evidence=optimization_evidence,
         **kw,  # type: ignore[arg-type]
     )
 
@@ -144,6 +153,8 @@ def test_b07_complete_multitrial_evidence_can_qualify() -> None:
         "security": "ok",
         "secondary": "ok",
         "optimization_exercised": "ok",
+        "token_semantics": "ok",
+        "configuration_equivalent": "ok",
         "uncertainty": "ok",
     }
     assert report["ac14_blockers"] == []
@@ -231,4 +242,4 @@ def test_b07_oracles_are_independent_subprocess_checks(tmp_path: Path) -> None:
 
 def test_b07_all_tasks_representative() -> None:
     assert all(t.representative for t in ev.TASKS)
-    assert len(ev.TASKS) == 5
+    assert len(ev.TASKS) == 6

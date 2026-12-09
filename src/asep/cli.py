@@ -28,7 +28,9 @@ EXIT_CODES = {"ok": 0, "stale": 2, "expired": 2, "unavailable": 2, "denied": 3, 
 
 def _service(workspace: Path) -> AsepService:
     return AsepService(
-        workspace.resolve(), snapshot_blobs=os.environ.get("ASEP_SNAPSHOT_BLOBS") == "1"
+        workspace.resolve(),
+        snapshot_blobs=os.environ.get("ASEP_SNAPSHOT_BLOBS") == "1",
+        record_decisions=os.environ.get("ASEP_EVAL_RECORD_DECISIONS") == "1",
     )
 
 

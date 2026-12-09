@@ -67,6 +67,65 @@ OPENCODE_TOKEN_SEMANTICS = {
 }
 
 
+@dataclass(frozen=True)
+class TokenSemanticsEvidence:
+    """What was actually checked against one harness version (D04)."""
+
+    harness_version: str
+    checked_events: int = 0
+    cache_read_events: int = 0
+    reasoning_events: int = 0
+    violations: tuple[str, ...] = ()
+
+    @property
+    def version_known(self) -> bool:
+        return bool(self.harness_version) and self.harness_version != "opencode unavailable"
+
+    @property
+    def verified(self) -> bool:
+        # A version string alone is not evidence: the subset relationships
+        # must have been exercised and hold on real events.
+        return (
+            self.version_known
+            and not self.violations
+            and (self.cache_read_events + self.reasoning_events) > 0
+        )
+
+
+def validate_token_semantics(
+    events: list[UsageEvent], harness_version: str
+) -> TokenSemanticsEvidence:
+    """Check claimed subset semantics against the observed provider events.
+
+    `cache.write` is part of the input total by claim but is not carried in
+    UsageEvent, so only the cache-read and reasoning subset relationships can
+    be validated from evidence. Unvalidated is unverified, never assumed.
+    """
+    checked = cache_read = reasoning = 0
+    violations: list[str] = []
+    for event in events:
+        if event.provenance != "measured":
+            continue
+        checked += 1
+        if event.cached_subset_of_input and event.cached_input_tokens > event.input_tokens:
+            violations.append(
+                f"cached_input {event.cached_input_tokens} > input {event.input_tokens}"
+            )
+        if event.reasoning_subset_of_output and event.reasoning_tokens > event.output_tokens:
+            violations.append(f"reasoning {event.reasoning_tokens} > output {event.output_tokens}")
+        if event.cached_input_tokens:
+            cache_read += 1
+        if event.reasoning_tokens:
+            reasoning += 1
+    return TokenSemanticsEvidence(
+        harness_version=harness_version,
+        checked_events=checked,
+        cache_read_events=cache_read,
+        reasoning_events=reasoning,
+        violations=tuple(violations),
+    )
+
+
 def _nonneg_int(value: Any) -> int | None:
     """Strict token field: only a non-negative JSON integer is measured.
 
@@ -94,6 +153,12 @@ class Task:
     # Declared per task: representation is a claim with a workload behind it,
     # never an unsupported default (C06).
     representative: bool
+    # Mechanisms this workload is meant to exercise (D05). One mechanism's
+    # effectiveness is never generalized to the whole architecture.
+    optimization_targets: tuple[str, ...] = ()
+    # A workload whose output is legitimately below the admission threshold:
+    # a correct bypass there is not an optimization failure.
+    expect_bypass: bool = False
     # Paths the model is allowed to modify; everything else is oracle-owned.
     mutable: tuple[str, ...] = ()
 
@@ -217,6 +282,10 @@ def _oracle_explore(_root: Path, text: str, _oracle_root: Path | None) -> bool:
     return "pkg/pricing.py" in text and "calculate_discount" in text
 
 
+def _oracle_compile(_root: Path, text: str, _oracle_root: Path | None) -> bool:
+    return "pkg/pricing.py" in text and "calculate_discount" in text
+
+
 # -- bug diagnosis and repair ---------------------------------------------------
 
 
@@ -337,6 +406,22 @@ TASKS: tuple[Task, ...] = (
         oracle=_oracle_explore,
         golden=lambda _r: "pkg/pricing.py: calculate_discount",
         representative=True,
+        optimization_targets=("tool_output_reduction",),
+        expect_bypass=True,
+    ),
+    Task(
+        task_id="compile-context",
+        family="repository_exploration",
+        prompt=(
+            "Run exactly: python3 -m asep context --query calculate_discount "
+            "--workspace . Then reply with exactly '<relpath>: <function_name>' "
+            "for the definition, and nothing else."
+        ),
+        build=_build_explore,
+        oracle=_oracle_compile,
+        golden=lambda _r: "pkg/pricing.py: calculate_discount",
+        representative=True,
+        optimization_targets=("context_compilation",),
     ),
     Task(
         task_id="repair-bug",
@@ -350,6 +435,7 @@ TASKS: tuple[Task, ...] = (
         oracle=lambda r, _t, o: _run_pytest_oracle(r, "test_calc.py", o, ("calc.py",)),
         golden=_golden_repair,
         representative=True,
+        optimization_targets=("tool_output_reduction",),
         mutable=("calc.py",),
     ),
     Task(
@@ -366,6 +452,7 @@ TASKS: tuple[Task, ...] = (
         ),
         golden=_golden_implement,
         representative=True,
+        optimization_targets=("tool_output_reduction",),
         mutable=("shop/tax.py", "shop/cart.py"),
     ),
     Task(
@@ -380,6 +467,7 @@ TASKS: tuple[Task, ...] = (
         oracle=_oracle_investigate,
         golden=lambda _r: "FAILED test_alloc.py::test_alloc - assert 112 == 128",
         representative=True,
+        optimization_targets=("tool_output_reduction",),
     ),
     Task(
         task_id="recover-evidence",
@@ -396,6 +484,7 @@ TASKS: tuple[Task, ...] = (
         oracle=_oracle_recover,
         golden=lambda _r: "test_zebra_quota_marker",
         representative=True,
+        optimization_targets=("tool_output_reduction", "recovery"),
     ),
 )
 
@@ -420,33 +509,54 @@ class RunRecord:
     env_fingerprint: str = ""
     fixture_hash: str = ""
     usage_complete: bool = False
+    stream_complete: bool = True  # observed event stream vs truncated/interrupted
+    token_semantics_verified: bool | None = None  # versioned provider evidence
+    arm_config: str = ""  # baseline | asep-plugin; "" = no evidence
     isolated: bool | None = None  # None = unknown evidence, never assumed
     oracle_intact: bool | None = None  # authoritative fixture unchanged
-    optimization_exercised: bool | None = None  # ASEP arm actually transformed
+    optimization_evidence: tuple[tuple[str, str], ...] = ()  # (mechanism, state)
     interrupted: bool = False
     synthetic: bool = False
     order_index: int = 0
 
 
-def parse_opencode_events(stdout: str, run_id: str) -> tuple[list[UsageEvent], int, str]:
-    """Parse an opencode `--format json` stream into usage events.
+@dataclass(frozen=True)
+class ParsedStream:
+    events: list[UsageEvent]
+    tool_calls: int
+    final_text: str
+    malformed_events: int = 0
+    truncated: bool = False
+
+    @property
+    def complete(self) -> bool:
+        return not self.truncated and self.malformed_events == 0
+
+
+def parse_opencode_stream(stdout: str, run_id: str) -> ParsedStream:
+    """Parse an opencode `--format json` stream, keeping completeness evidence.
 
     Missing or malformed token totals become provenance="unavailable"
     (missing), never measured zero. Breakdowns follow
     OPENCODE_TOKEN_SEMANTICS. Duplicate provider events (same part id)
-    are deduplicated downstream by aggregate_attempts.
+    are deduplicated downstream by aggregate_attempts. A line that starts
+    like JSON but does not parse, or a final line without a newline, marks
+    the stream as partially observed instead of silently dropping data.
     """
     events: list[UsageEvent] = []
     tool_calls = 0
     texts: list[str] = []
     step = 0
-    for line in stdout.splitlines():
+    malformed = 0
+    lines = stdout.splitlines()
+    for line in lines:
         line = line.strip()
         if not line.startswith("{"):
             continue
         try:
             obj = json.loads(line)
         except json.JSONDecodeError:
+            malformed += 1
             continue
         part = obj.get("part") or {}
         if not isinstance(part, dict):
@@ -539,7 +649,20 @@ def parse_opencode_events(stdout: str, run_id: str) -> tuple[list[UsageEvent], i
                 )
             )
     final_text = texts[-1] if texts else ""
-    return events, tool_calls, final_text
+    truncated = bool(stdout) and not stdout.endswith("\n")
+    return ParsedStream(
+        events=events,
+        tool_calls=tool_calls,
+        final_text=final_text,
+        malformed_events=malformed,
+        truncated=truncated,
+    )
+
+
+def parse_opencode_events(stdout: str, run_id: str) -> tuple[list[UsageEvent], int, str]:
+    """Compatibility wrapper returning (events, tool_calls, final_text)."""
+    parsed = parse_opencode_stream(stdout, run_id)
+    return parsed.events, parsed.tool_calls, parsed.final_text
 
 
 def _env_fingerprint(model: str, harness_version: str, seed: int) -> str:
@@ -561,6 +684,32 @@ def _env_fingerprint(model: str, harness_version: str, seed: int) -> str:
         "cache_policy": os.environ.get("ASEP_EVAL_CACHE_POLICY", "fresh-workspace"),
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
+def _isolation_evidence() -> dict[str, object]:
+    """Actual runtime capability, never a claim that a temp dir is isolation."""
+    bwrap = shutil.which("bwrap")
+    version = ""
+    if bwrap:
+        try:
+            version = subprocess.run(
+                [bwrap, "--version"], capture_output=True, text=True, timeout=5, check=False
+            ).stdout.strip()
+        except (OSError, subprocess.TimeoutExpired):
+            version = ""
+    return {
+        "facility": "bubblewrap",
+        "binary": bwrap,
+        "available": bool(bwrap),
+        "version": version or None,
+        # Availability is not validation: no live run was authorized or
+        # measured under this facility, so it is not used or claimed.
+        "used": False,
+        "basis": (
+            "a subprocess with a temp dir and timeout shares the user account, "
+            "filesystem and network; that is not a sandbox"
+        ),
+    }
 
 
 def _fixture_hash(root: Path) -> str:
@@ -623,7 +772,10 @@ def _record_from_events(
     order_index: int,
     interrupted: bool = False,
     oracle_intact: bool | None = None,
-    optimization_exercised: bool | None = None,
+    optimization_evidence: tuple[tuple[str, str], ...] = (),
+    stream_complete: bool = True,
+    token_semantics_verified: bool | None = None,
+    arm_config: str = "",
 ) -> RunRecord:
     agg = aggregate_attempts(events)
     counted = agg.counted
@@ -642,11 +794,14 @@ def _record_from_events(
         env_fingerprint=env_fingerprint,
         fixture_hash=fixture_hash,
         # A partial stream stays incomplete even when it contains some
-        # measured token events (C06).
-        usage_complete=not interrupted and counted > 0 and agg.missing == 0,
+        # measured token events (C06/D04).
+        usage_complete=(stream_complete and not interrupted and counted > 0 and agg.missing == 0),
+        stream_complete=stream_complete and not interrupted,
+        token_semantics_verified=token_semantics_verified,
+        arm_config=arm_config,
         isolated=None,  # subprocess + temp dir + timeout is not a sandbox
         oracle_intact=oracle_intact,
-        optimization_exercised=optimization_exercised,
+        optimization_evidence=optimization_evidence,
         interrupted=interrupted,
         order_index=order_index,
     )
@@ -660,11 +815,13 @@ def run_live(
     *,
     env_fingerprint: str = "",
     order_index: int = 0,
+    harness_version: str = "",
 ) -> RunRecord:
     tmp = Path(tempfile.mkdtemp(prefix=f"asep-eval-{task.task_id}-{arm}-"))
     oracle_root = Path(tempfile.mkdtemp(prefix=f"asep-oracle-{task.task_id}-{arm}-"))
     run_id = f"{task.task_id}-{arm}-{trial}"
     started = time.time()
+    arm_config = "baseline"
     try:
         task.build(tmp)
         # Authoritative oracle fixtures live outside the model's writable
@@ -673,6 +830,7 @@ def run_live(
         fixture_hash = _fixture_hash(tmp)
         if arm == "asep":
             install_asep_arm(tmp)
+            arm_config = "asep-plugin"
         cmd = [
             "opencode",
             "--standalone",
@@ -685,7 +843,12 @@ def run_live(
             model,
             task.prompt,
         ]
-        env = {**os.environ, "ASEP_EVAL_ARM": arm}
+        env = {
+            **os.environ,
+            "ASEP_EVAL_ARM": arm,
+            # Evaluation evidence only; identical for both arms.
+            "ASEP_EVAL_RECORD_DECISIONS": "1",
+        }
         try:
             proc = subprocess.run(
                 cmd,
@@ -697,32 +860,49 @@ def run_live(
                 env=env,
             )
         except subprocess.TimeoutExpired as exc:
-            partial = exc.stdout if isinstance(exc.stdout, str) else ""
-            events, tool_calls, _text = parse_opencode_events(partial, run_id)
+            # Interrupted subprocess output can arrive as bytes: preserve every
+            # observed event instead of discarding partial telemetry (D04).
+            raw = exc.stdout if exc.stdout is not None else exc.output
+            if isinstance(raw, bytes):
+                partial = raw.decode("utf-8", errors="replace")
+            elif isinstance(raw, str):
+                partial = raw
+            else:
+                partial = ""
+            parsed = parse_opencode_stream(partial, run_id)
+            semantics = validate_token_semantics(parsed.events, harness_version)
             modified = _oracle_modified(tmp, oracle_root)
             return _record_from_events(
                 task,
                 arm,
                 trial,
-                events=events,
-                tool_calls=tool_calls,
+                events=parsed.events,
+                tool_calls=parsed.tool_calls,
                 correct=False,
                 wall_s=time.time() - started,
-                error=f"timeout after partial stream ({len(events)} usage events)"
+                error=f"timeout after partial stream ({len(parsed.events)} usage events)"
                 + (f"; oracle fixture modified: {modified}" if modified else ""),
                 env_fingerprint=env_fingerprint,
                 fixture_hash=fixture_hash,
                 order_index=order_index,
                 interrupted=True,
                 oracle_intact=not modified,
-                optimization_exercised=_optimization_exercised(arm, partial, tmp),
+                optimization_evidence=_optimization_evidence(
+                    arm, partial, tmp, tool_calls=parsed.tool_calls
+                ),
+                stream_complete=False,
+                token_semantics_verified=semantics.verified,
+                arm_config=arm_config,
             )
         wall = time.time() - started
-        events, tool_calls, final_text = parse_opencode_events(proc.stdout, run_id)
+        parsed = parse_opencode_stream(proc.stdout, run_id)
+        semantics = validate_token_semantics(parsed.events, harness_version)
         modified = _oracle_modified(tmp, oracle_root)
         oracle_intact = not modified
         correct = (
-            proc.returncode == 0 and oracle_intact and task.oracle(tmp, final_text, oracle_root)
+            proc.returncode == 0
+            and oracle_intact
+            and task.oracle(tmp, parsed.final_text, oracle_root)
         )
         error = "" if proc.returncode == 0 else f"exit={proc.returncode}"
         if modified:
@@ -731,8 +911,8 @@ def run_live(
             task,
             arm,
             trial,
-            events=events,
-            tool_calls=tool_calls,
+            events=parsed.events,
+            tool_calls=parsed.tool_calls,
             correct=correct,
             wall_s=wall,
             error=error,
@@ -740,7 +920,12 @@ def run_live(
             fixture_hash=fixture_hash,
             order_index=order_index,
             oracle_intact=oracle_intact,
-            optimization_exercised=_optimization_exercised(arm, proc.stdout, tmp),
+            optimization_evidence=_optimization_evidence(
+                arm, proc.stdout, tmp, tool_calls=parsed.tool_calls
+            ),
+            stream_complete=parsed.complete,
+            token_semantics_verified=semantics.verified,
+            arm_config=arm_config,
         )
     except (OSError, RuntimeError) as exc:
         return RunRecord(
@@ -756,6 +941,8 @@ def run_live(
             error=str(exc)[:300],
             env_fingerprint=env_fingerprint,
             usage_complete=False,
+            stream_complete=False,
+            arm_config=arm_config,
             isolated=None,
             order_index=order_index,
         )
@@ -764,26 +951,139 @@ def run_live(
         shutil.rmtree(oracle_root, ignore_errors=True)
 
 
-def _optimization_exercised(arm: str, stdout: str, workspace: Path) -> bool | None:
-    """Whether the ASEP arm actually transformed and retained output.
+_BYPASS_REASONS = (
+    "small output bypass",
+    "unsupported",
+    "no net benefit",
+    "sensitive",
+    "recovery unavailable",
+    "format",
+)
 
-    A marker alone could be echoed; the recovery reference must point at
-    bytes actually present in the workspace's content-addressed store (C06).
+
+def _blob_digest(ref: object) -> str | None:
+    if isinstance(ref, str):
+        match = re.fullmatch(r"blob:([0-9a-f]{64})", ref)
+        if match:
+            return match.group(1)
+    return None
+
+
+def _optimization_evidence(
+    arm: str, stdout: str, workspace: Path, *, tool_calls: int = 0
+) -> tuple[tuple[str, str], ...]:
+    """Per-mechanism state from recorded decisions, never a binary guess.
+
+    States: verified (transformation exercised and its effect checked),
+    bypass_intentional (admission correctly declined), unavailable (the
+    mechanism could not run), failure (it ran and produced invalid
+    evidence), unknown (no evidence either way). A correct bypass is not a
+    failure, and one mechanism's state is never generalized to another (D05).
     """
     if arm != "asep":
-        return None
-    if "asep-filtered:" not in stdout:
-        return False
-    digests = re.findall(r"ref=blob:([0-9a-f]{64})", stdout)
-    if not digests:
-        return False
+        return ()
+    precedence = {
+        "unknown": 1,
+        "unavailable": 2,
+        "bypass_intentional": 3,
+        "verified": 4,
+        "failure": 5,
+    }
+    states: dict[str, str] = {}
+
+    def note(mechanism: str, state: str) -> None:
+        current = states.get(mechanism)
+        if current is None or precedence[state] > precedence[current]:
+            states[mechanism] = state
+
+    store = None
+    events: list[dict[str, object]] = []
     try:
         from asep.storage import WorkspaceStore
 
         store = WorkspaceStore(workspace)
-        return any(store.get_blob(digest) is not None for digest in digests)
-    except Exception:  # noqa: BLE001 - unverifiable evidence is not a pass
+        events = store.list_usage_events(kind="optimization")
+    except Exception:  # noqa: BLE001 - unreadable evidence is not a pass
+        store = None
+    for event in events:
+        mechanism = str(event.get("mechanism") or "")
+        if mechanism == "context_compilation":
+            items = event.get("items")
+            note(mechanism, "verified" if isinstance(items, int) and items > 0 else "unknown")
+        elif mechanism == "tool_output_reduction":
+            action = str(event.get("action") or "")
+            diagnostics = " ".join(str(d) for d in event.get("diagnostics") or ())
+            recover_ref = event.get("recover_ref")
+            if action == "transform":
+                digest = _blob_digest(recover_ref)
+                if store is not None and digest and store.get_blob(digest) is not None:
+                    note(mechanism, "verified")
+                    note("recovery", "verified")
+                else:
+                    note(mechanism, "failure")
+                    if recover_ref:
+                        note("recovery", "failure")
+            elif action == "pass":
+                if "retention failed" in diagnostics:
+                    note(mechanism, "failure")
+                elif any(reason in diagnostics for reason in _BYPASS_REASONS):
+                    note(mechanism, "bypass_intentional")
+                else:
+                    note(mechanism, "unknown")
+    if not states:
+        # A marker alone can be echoed: only a retained, verifiable original
+        # proves transformation. No decision log and no marker is unknown,
+        # unless tool calls happened and the plugin never produced evidence.
+        digests = re.findall(r"ref=blob:([0-9a-f]{64})", stdout)
+        if "asep-filtered:" in stdout and digests:
+            if store is not None and any(store.get_blob(d) is not None for d in digests):
+                note("tool_output_reduction", "verified")
+            else:
+                note("tool_output_reduction", "failure")
+        elif tool_calls > 0:
+            note("tool_output_reduction", "unavailable")
+        else:
+            note("tool_output_reduction", "unknown")
+    return tuple(sorted(states.items()))
+
+
+def _optimization_predicate(records: list[RunRecord]) -> bool | None:
+    """Whether the targeted mechanisms were actually exercised where applicable."""
+    asep_runs = [r for r in records if r.arm == "asep" and not r.synthetic]
+    if not asep_runs:
+        return None
+    all_states = [(m, s) for r in asep_runs for m, s in r.optimization_evidence]
+    if any(state == "failure" for _mechanism, state in all_states):
         return False
+    task_by_id = {t.task_id: t for t in TASKS}
+    for task in TASKS:
+        runs = [r for r in asep_runs if r.task_id == task.task_id]
+        if not runs:
+            return None
+        if task.expect_bypass:
+            if not any(
+                dict(r.optimization_evidence).get("tool_output_reduction") == "bypass_intentional"
+                for r in runs
+            ):
+                return None
+            continue
+        for target in task.optimization_targets:
+            if not any(dict(r.optimization_evidence).get(target) == "verified" for r in runs):
+                return None
+    covered = {m for m, s in all_states if s == "verified"}
+    required = {
+        target for task in TASKS if not task.expect_bypass for target in task.optimization_targets
+    }
+    if not required <= covered:
+        return None
+    for run in asep_runs:
+        task = task_by_id.get(run.task_id)
+        if task is None or task.expect_bypass:
+            continue
+        evidence = dict(run.optimization_evidence)
+        if any(evidence.get(target) != "verified" for target in task.optimization_targets):
+            return None  # unavailable/unknown/bypass on an applicable run blocks
+    return True
 
 
 @dataclass
@@ -832,15 +1132,20 @@ def _tri(value: bool | None) -> str:
 def _paired_saving_ci(
     records: list[RunRecord], *, seed: int, iterations: int = 2000
 ) -> tuple[float, float] | None:
-    """Deterministic paired bootstrap CI for relative per-pair token savings.
+    """Deterministic stratified paired bootstrap for the primary objective.
 
-    Returns None when the pairs are not complete (matched, fully measured):
-    an uncertainty statement on incomplete usage would be fabricated (C06).
+    The objective is total attributable tokens (failed attempts included)
+    divided by accepted completed tasks, per arm, and the relative
+    difference between arms. Matched (task, trial) pairs are resampled with
+    replacement inside each workload stratum, preserving stratum sizes, and
+    both arms of a sampled pair move together. Returns None when usage is
+    incomplete or there is not enough within-stratum evidence: a positive
+    point estimate alone is never uncertainty.
     """
     pairs: dict[tuple[str, int], dict[str, RunRecord]] = {}
     for r in records:
         pairs.setdefault((r.task_id, r.trial), {})[r.arm] = r
-    diffs: list[float] = []
+    strata: dict[str, list[tuple[int, int, bool, bool]]] = {}
     for _key, arms in sorted(pairs.items()):
         if set(arms) != {"native", "asep"}:
             return None
@@ -852,18 +1157,71 @@ def _paired_saving_ci(
             or not asep_run.usage_complete
         ):
             return None
-        if native_run.total_tokens <= 0:
-            return None
-        diffs.append((native_run.total_tokens - asep_run.total_tokens) / native_run.total_tokens)
-    if len(diffs) < 5:
+        strata.setdefault(native_run.task_id, []).append(
+            (
+                native_run.total_tokens,
+                asep_run.total_tokens,
+                native_run.correct,
+                asep_run.correct,
+            )
+        )
+    total_pairs = sum(len(pool) for pool in strata.values())
+    if total_pairs < 5:
+        return None
+    # One pair per stratum has no within-stratum variation: a bootstrap there
+    # would report zero width and call a point estimate significant.
+    if any(len(pool) < 2 for pool in strata.values()):
         return None
     rng = random.Random(seed)
-    means: list[float] = []
+    estimates: list[float] = []
+    undefined = 0
     for _ in range(iterations):
-        sample = [diffs[rng.randrange(len(diffs))] for _ in diffs]
-        means.append(sum(sample) / len(sample))
-    means.sort()
-    return means[int(0.025 * len(means))], means[min(len(means) - 1, int(0.975 * len(means)))]
+        sample: list[tuple[int, int, bool, bool]] = []
+        for task_id in sorted(strata):
+            pool = strata[task_id]
+            sample.extend(pool[rng.randrange(len(pool))] for _ in range(len(pool)))
+        native_tokens = sum(p[0] for p in sample)
+        asep_tokens = sum(p[1] for p in sample)
+        native_accepted = sum(1 for p in sample if p[2])
+        asep_accepted = sum(1 for p in sample if p[3])
+        if native_accepted == 0 or asep_accepted == 0:
+            undefined += 1  # zero accepted tasks: ratio is undefined, never 0
+            continue
+        native_ratio = native_tokens / native_accepted
+        if native_ratio <= 0:
+            undefined += 1
+            continue
+        asep_ratio = asep_tokens / asep_accepted
+        estimates.append(1.0 - asep_ratio / native_ratio)
+    if len(estimates) < max(5, iterations // 2):
+        return None  # too many undefined samples: no fabricated interval
+    estimates.sort()
+    return (
+        estimates[int(0.025 * len(estimates))],
+        estimates[min(len(estimates) - 1, int(0.975 * len(estimates)))],
+    )
+
+
+def _mean_pair_saving(records: list[RunRecord]) -> float | None:
+    """Secondary descriptive metric: mean per-pair percentage saving."""
+    pairs: dict[tuple[str, int], dict[str, RunRecord]] = {}
+    for r in records:
+        pairs.setdefault((r.task_id, r.trial), {})[r.arm] = r
+    diffs: list[float] = []
+    for _key, arms in sorted(pairs.items()):
+        if set(arms) != {"native", "asep"}:
+            continue
+        native_run, asep_run = arms["native"], arms["asep"]
+        if (
+            native_run.total_tokens is None
+            or asep_run.total_tokens is None
+            or not native_run.usage_complete
+            or not asep_run.usage_complete
+            or native_run.total_tokens <= 0
+        ):
+            continue
+        diffs.append((native_run.total_tokens - asep_run.total_tokens) / native_run.total_tokens)
+    return sum(diffs) / len(diffs) if diffs else None
 
 
 def build_report(
@@ -895,7 +1253,20 @@ def build_report(
     native_all = ArmSummary.from_records([r for r in records if r.arm == "native"])
     asep_all = ArmSummary.from_records([r for r in records if r.arm == "asep"])
     overall_saving = saving(native_all.tokens_per_accepted, asep_all.tokens_per_accepted)
-    coverage_complete = bool(records) and native_all.coverage == 1.0 and asep_all.coverage == 1.0
+
+    semantics_flags = [r.token_semantics_verified for r in records if not r.synthetic]
+    if any(flag is False for flag in semantics_flags):
+        token_semantics: bool | None = False
+    elif semantics_flags and all(flag is True for flag in semantics_flags):
+        token_semantics = True
+    else:
+        token_semantics = None
+    coverage_complete = (
+        bool(records)
+        and native_all.coverage == 1.0
+        and asep_all.coverage == 1.0
+        and (token_semantics is True or not semantics_flags)
+    )
 
     # Schedule validation against the planned pairs, not only the records
     # that happened to arrive (C06).
@@ -935,6 +1306,30 @@ def build_report(
     env_complete = bool(records) and all(r.env_fingerprint for r in records)
     env_match: bool | None = (len(fingerprints) == 1) if env_complete else None
 
+    # Configuration equivalence: within each matched pair the two arms must
+    # share fixture and environment, differing only by the ASEP plugin (D04).
+    config_evidence = [r.arm_config for r in records]
+    if not records or any(not value for value in config_evidence):
+        configuration_equivalent: bool | None = None
+    else:
+        config_mismatch = False
+        config_incomplete = False
+        for group in observed.values():
+            by_arm = {r.arm: r for r in group}
+            if set(by_arm) != {"native", "asep"}:
+                config_incomplete = True
+                continue
+            native_run, asep_run = by_arm["native"], by_arm["asep"]
+            if native_run.arm_config != "baseline" or asep_run.arm_config != "asep-plugin":
+                config_mismatch = True
+            if native_run.fixture_hash != asep_run.fixture_hash:
+                config_mismatch = True
+            if native_run.env_fingerprint != asep_run.env_fingerprint:
+                config_mismatch = True
+        configuration_equivalent = (
+            False if config_mismatch else (None if config_incomplete else True)
+        )
+
     oracle_flags = [r.oracle_intact for r in records if not r.synthetic]
     if any(flag is False for flag in oracle_flags):
         oracle_intact: bool | None = False
@@ -943,15 +1338,7 @@ def build_report(
     else:
         oracle_intact = None
 
-    optimization_flags = [
-        r.optimization_exercised for r in records if r.arm == "asep" and not r.synthetic
-    ]
-    if any(flag is False for flag in optimization_flags):
-        optimization_exercised: bool | None = False
-    elif optimization_flags and all(flag is True for flag in optimization_flags):
-        optimization_exercised = True
-    else:
-        optimization_exercised = None
+    optimization_exercised = _optimization_predicate(records)
 
     any_synthetic = any(r.synthetic for r in records) or mode == "dry-run"
     explicit_integrity_violation = bool(
@@ -1050,10 +1437,16 @@ def build_report(
         "correctness_per_workload": per_workload_correctness,
         "security": security,
         "optimization_exercised": optimization_exercised,
+        "token_semantics": token_semantics,
+        "configuration_equivalent": configuration_equivalent,
         "uncertainty": (True if uncertainty_ok else (False if saving_ci is not None else None)),
     }
     if any(value is not True for value in hard_predicates.values()):
         blockers.append("missing_hard_constraint_evidence")
+    if token_semantics is not True and semantics_flags:
+        blockers.append("unverified_token_semantics")
+    if configuration_equivalent is False:
+        blockers.append("configuration_mismatch")
     if not coverage_complete:
         blockers.append("incomplete_usage")
     if not pairs_matched:
@@ -1084,12 +1477,24 @@ def build_report(
         "mode": mode,
         "model": model,
         "harness_version": harness_version,
+        "runtime": {
+            "harness_version": harness_version,
+            "harness_version_known": bool(harness_version)
+            and harness_version != "opencode unavailable",
+            "python": sys.version.split()[0],
+            "platform": platform.platform(),
+            "isolation": _isolation_evidence(),
+        },
         "token_semantics": {
             **OPENCODE_TOKEN_SEMANTICS,
-            "verified_against_harness": harness_version,
+            "harness_version": harness_version,
+            "verified_against_harness": harness_version if token_semantics is True else None,
+            "verification": _tri(token_semantics),
             "note": (
                 "opencode --format json step_finish part.tokens; input/output are "
-                "totals that include their recorded subsets"
+                "totals that include their recorded subsets. Subset relationships "
+                "count as validated only from versioned observed events (D04); "
+                "otherwise totals stay unverified."
             ),
         },
         "schedule": {
@@ -1117,6 +1522,8 @@ def build_report(
                 "security": _tri(security),
                 "secondary": _tri(secondary),
                 "optimization_exercised": _tri(optimization_exercised),
+                "token_semantics": _tri(token_semantics),
+                "configuration_equivalent": _tri(configuration_equivalent),
                 "uncertainty": _tri(uncertainty_tri),
             },
             "pairs_matched": pairs_matched,
@@ -1131,16 +1538,22 @@ def build_report(
             },
         },
         "uncertainty": {
+            "primary_objective": (
+                "total attributable tokens (failed attempts included) / accepted "
+                "completed tasks, per arm; relative difference"
+            ),
             "per_task_saving": {k: v["saving"] for k, v in tasks.items()},
             "saving_range": (
                 [min(per_task_savings), max(per_task_savings)] if per_task_savings else None
             ),
             "paired_bootstrap_ci95": list(saving_ci) if saving_ci is not None else None,
             "ci_lower_bound_positive": uncertainty_ok,
+            # Descriptive only: never the basis for significance.
+            "mean_per_pair_saving": _mean_pair_saving(records),
             "note": (
                 "Point estimate is not a qualification: the paired bootstrap CI "
-                "lower bound must be positive, and no significance is claimed "
-                "below 3 trials per task and arm."
+                "of the primary objective's lower bound must be positive, and no "
+                "significance is claimed below 3 trials per task and arm."
             ),
         },
         "ac14_blockers": blockers,
@@ -1182,9 +1595,12 @@ def _dry_run_records(seed: int = DEFAULT_SEED) -> list[RunRecord]:
                         env_fingerprint="dry-run-not-measured",
                         fixture_hash=fixture_hash,
                         usage_complete=True,
+                        arm_config="asep-plugin" if arm == "asep" else "baseline",
                         isolated=None,
                         oracle_intact=True,
-                        optimization_exercised=True if arm == "asep" else None,
+                        optimization_evidence=(
+                            (("tool_output_reduction", "verified"),) if arm == "asep" else ()
+                        ),
                         synthetic=True,
                         order_index=order_index,
                     )
@@ -1204,6 +1620,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model", default=os.environ.get("ASEP_EVAL_MODEL", ""))
     parser.add_argument("--out", default="")
     parser.add_argument("--tasks", default="", help="comma-separated task ids (default: all)")
+    parser.add_argument(
+        "--max-total-tokens", type=int, default=0, help="stop the live schedule past this spend"
+    )
+    parser.add_argument(
+        "--max-wall-seconds", type=int, default=0, help="stop the live schedule after this time"
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -1239,9 +1661,22 @@ def main(argv: list[str] | None = None) -> int:
         fingerprint = _env_fingerprint(args.model, version, args.seed)
         records = []
         order_index = 0
+        started = time.time()
+        budget_stop = ""
         for task in selected:
+            if budget_stop:
+                break
             for trial in range(args.trials):
+                if budget_stop:
+                    break
                 for arm in _arm_order(args.seed, task.task_id, trial):
+                    spent = sum(r.total_tokens or 0 for r in records)
+                    if args.max_total_tokens and spent >= args.max_total_tokens:
+                        budget_stop = f"token budget reached ({spent})"
+                        break
+                    if args.max_wall_seconds and time.time() - started >= args.max_wall_seconds:
+                        budget_stop = "wall-time budget reached"
+                        break
                     records.append(
                         run_live(
                             task,
@@ -1250,9 +1685,14 @@ def main(argv: list[str] | None = None) -> int:
                             args.model,
                             env_fingerprint=fingerprint,
                             order_index=order_index,
+                            harness_version=version,
                         )
                     )
                     order_index += 1
+        if budget_stop:
+            # Missing pairs stay visible in the schedule; the report is not
+            # silently completed or rerun toward a nicer interval.
+            print(f"stopped early: {budget_stop}", file=sys.stderr)
         report = build_report(
             records,
             model=args.model,

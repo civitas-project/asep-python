@@ -10,6 +10,7 @@ import json
 import re
 import time
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -170,6 +171,7 @@ class AsepService:
         parser_fn: ParserFn = parse_file,
         retention: RetentionPolicy | None = None,
         snapshot_blobs: bool = False,
+        record_decisions: bool = False,
         max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
         now_fn: Callable[[], float] = time.time,
     ) -> None:
@@ -180,6 +182,7 @@ class AsepService:
         self._parser_fn = parser_fn
         self.retention = retention or RetentionPolicy()
         self.snapshot_blobs = snapshot_blobs
+        self.record_decisions = record_decisions
         self.max_file_bytes = max_file_bytes
         self._now = now_fn
 
@@ -411,8 +414,7 @@ class AsepService:
         """
         if not self.store.fts_available:
             return
-        gen = self.store.generation()
-        uncovered = self.store.fts_uncovered_sources()
+        gen, uncovered = self.store.fts_backfill_plan()
         if not uncovered:
             return
         rows: list[tuple[str, str, str, str]] = []
@@ -553,7 +555,7 @@ class AsepService:
             scan_sources = sources
             if tokens:
                 fts_terms = list(dict.fromkeys(tokens))
-                fts_refs = self.store.fts_search_refs(fts_terms)
+                fts_refs = self.store.fts_search_refs(fts_terms, expected_generation=generation)
                 if fts_refs is not None:
                     wanted = set(fts_refs)
                     scan_sources = [s for s in sources if s.ref_id in wanted]
@@ -842,7 +844,18 @@ class AsepService:
             if new_used == used and new_sufficiency is sufficiency_now:
                 break
             used, sufficiency_now = new_used, new_sufficiency
-        return replace(bundle, sufficiency=sufficiency_now, used_estimate_tokens=used)
+        final_bundle = replace(bundle, sufficiency=sufficiency_now, used_estimate_tokens=used)
+        if self.record_decisions:
+            with suppress(Exception):
+                self.store.record_usage(
+                    {
+                        "kind": "optimization",
+                        "mechanism": "context_compilation",
+                        "items": len(final_bundle.items),
+                        "sufficiency": final_bundle.sufficiency.value,
+                    }
+                )
+        return final_bundle
 
     @staticmethod
     def _cap_unknown(unknown_all: list[str]) -> tuple[str, ...]:
@@ -1618,26 +1631,46 @@ class AsepService:
         # reduced output is exposed only after the original is durably
         # retained; any retention failure passes the native output through.
         snapshot = bool(payload.get("snapshot_original")) and not looks_sensitive(evidence.output)
+
+        def respond(reply: dict[str, Any]) -> dict[str, Any]:
+            if self.record_decisions:
+                with suppress(Exception):
+                    self.store.record_usage(
+                        {
+                            "kind": "optimization",
+                            "mechanism": "tool_output_reduction",
+                            "action": reply["action"],
+                            "format": reply["format"],
+                            "diagnostics": list(reply["diagnostics"]),
+                            "recover_ref": reply["recover_ref"],
+                        }
+                    )
+            return reply
+
         if not snapshot:
             result = transform_tool_output(evidence, recoverable=False)
-            return {
-                "action": "pass",
-                "output": evidence.output,
-                "format": result.format,
-                "omitted_lines": 0,
-                "diagnostics": list(result.diagnostics),
-                "recover_ref": None,
-            }
+            return respond(
+                {
+                    "action": "pass",
+                    "output": evidence.output,
+                    "format": result.format,
+                    "omitted_lines": 0,
+                    "diagnostics": list(result.diagnostics),
+                    "recover_ref": None,
+                }
+            )
         result = transform_tool_output(evidence, recoverable=True)
         if result.action != "transform":
-            return {
-                "action": "pass",
-                "output": evidence.output,
-                "format": result.format,
-                "omitted_lines": 0,
-                "diagnostics": list(result.diagnostics),
-                "recover_ref": None,
-            }
+            return respond(
+                {
+                    "action": "pass",
+                    "output": evidence.output,
+                    "format": result.format,
+                    "omitted_lines": 0,
+                    "diagnostics": list(result.diagnostics),
+                    "recover_ref": None,
+                }
+            )
         try:
             digest = self.store.put_blob(
                 evidence.output.encode("utf-8"),
@@ -1646,23 +1679,27 @@ class AsepService:
                 expires_at=self._now() + self.retention.snapshot_days * 86_400.0,
             )
         except Exception as exc:  # retention failure: never expose reduced text
-            return {
-                "action": "pass",
-                "output": evidence.output,
-                "format": result.format,
-                "omitted_lines": 0,
-                "diagnostics": (f"snapshot retention failed: {exc}",),
-                "recover_ref": None,
-            }
+            return respond(
+                {
+                    "action": "pass",
+                    "output": evidence.output,
+                    "format": result.format,
+                    "omitted_lines": 0,
+                    "diagnostics": (f"snapshot retention failed: {exc}",),
+                    "recover_ref": None,
+                }
+            )
         output = result.output.rstrip("\n") + recovery_wrapper_line(digest)
-        return {
-            "action": "transform",
-            "output": output,
-            "format": result.format,
-            "omitted_lines": result.omitted_lines,
-            "diagnostics": list(result.diagnostics),
-            "recover_ref": f"blob:{digest}",
-        }
+        return respond(
+            {
+                "action": "transform",
+                "output": output,
+                "format": result.format,
+                "omitted_lines": result.omitted_lines,
+                "diagnostics": list(result.diagnostics),
+                "recover_ref": f"blob:{digest}",
+            }
+        )
 
     # -- handoff -------------------------------------------------------------------
     def build_handoff(

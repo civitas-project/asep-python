@@ -131,6 +131,10 @@ CREATE TABLE IF NOT EXISTS fts_coverage (
     version_digest TEXT NOT NULL,
     generation INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS pending_blob_deletions (
+    digest TEXT PRIMARY KEY,
+    queued_at REAL NOT NULL
+);
 """
 
 
@@ -656,25 +660,40 @@ class WorkspaceStore:
         return generation, sources, symbols, relations
 
     # -- FTS lexical retrieval ----------------------------------------------
-    def fts_uncovered_sources(self) -> list[tuple[str, str, str]]:
-        """(ref_id, relpath, version_digest) whose FTS entry is absent or stale."""
+    def fts_backfill_plan(self) -> tuple[int, list[tuple[str, str, str]]]:
+        """(generation, uncovered sources) read from one coherent snapshot.
+
+        The generation and the source/coverage rows come from the same read
+        transaction, so a caller can bind its later backfill to exactly the
+        snapshot it planned against (D01).
+        """
         if not self.fts_available:
-            return []
+            return 0, []
         with self._connect() as conn:
-            sources = conn.execute(
-                "SELECT ref_id, relpath, version_digest, generation FROM sources ORDER BY relpath"
-            ).fetchall()
-            coverage = {
-                str(r["ref_id"]): (str(r["version_digest"]), int(r["generation"]))
-                for r in conn.execute("SELECT ref_id, version_digest, generation FROM fts_coverage")
-            }
-            present = {str(r[0]) for r in conn.execute("SELECT DISTINCT ref_id FROM file_fts")}
-        return [
-            (str(r["ref_id"]), str(r["relpath"]), str(r["version_digest"]))
-            for r in sources
-            if coverage.get(str(r["ref_id"])) != (str(r["version_digest"]), int(r["generation"]))
-            or str(r["ref_id"]) not in present
-        ]
+            conn.execute("BEGIN")
+            try:
+                generation = int(self._meta_get(conn, "generation", "0"))
+                sources = conn.execute(
+                    "SELECT ref_id, relpath, version_digest, generation FROM sources"
+                    " ORDER BY relpath"
+                ).fetchall()
+                coverage = {
+                    str(r["ref_id"]): (str(r["version_digest"]), int(r["generation"]))
+                    for r in conn.execute(
+                        "SELECT ref_id, version_digest, generation FROM fts_coverage"
+                    )
+                }
+                present = {str(r[0]) for r in conn.execute("SELECT DISTINCT ref_id FROM file_fts")}
+                uncovered = [
+                    (str(r["ref_id"]), str(r["relpath"]), str(r["version_digest"]))
+                    for r in sources
+                    if coverage.get(str(r["ref_id"]))
+                    != (str(r["version_digest"]), int(r["generation"]))
+                    or str(r["ref_id"]) not in present
+                ]
+                return generation, uncovered
+            finally:
+                conn.rollback()
 
     def fts_backfill(
         self, rows: list[tuple[str, str, str, str]], *, expected_generation: int
@@ -735,15 +754,19 @@ class WorkspaceStore:
             for r in sources
         )
 
-    def fts_search_refs(self, terms: list[str]) -> list[str] | None:
+    def fts_search_refs(
+        self, terms: list[str], *, expected_generation: int | None = None
+    ) -> list[str] | None:
         """Ref ids whose trigram FTS body contains any term as a substring.
 
         Returns None — signalling a full-scan fallback — when FTS5/trigram
         is unavailable, when any term is shorter than one trigram (fewer
-        than 3 characters cannot be proven by trigram search), or when FTS
-        coverage does not match the current source identities and versions
-        (C03). Results are never silently truncated: every matching ref is
-        returned (B04).
+        than 3 characters cannot be proven by trigram search), when FTS
+        coverage does not match the current source identities and versions,
+        or when `expected_generation` no longer matches the store (D01).
+        Coverage validation and retrieval run in ONE read transaction, so
+        they can never observe different generations. Results are never
+        silently truncated: every matching ref is returned (B04).
         """
         if not self.fts_available:
             return None
@@ -755,15 +778,23 @@ class WorkspaceStore:
         query = " OR ".join(parts)
         try:
             with self._connect() as conn:
-                if not self._fts_coverage_complete(conn):
-                    return None  # stale/incomplete coverage: scan fallback
-                rows = conn.execute(
-                    "SELECT ref_id FROM file_fts WHERE file_fts MATCH ? ORDER BY bm25(file_fts)",
-                    (query,),
-                ).fetchall()
+                conn.execute("BEGIN")
+                try:
+                    current = int(self._meta_get(conn, "generation", "0"))
+                    if expected_generation is not None and current != expected_generation:
+                        return None  # caller's snapshot moved: exhaustive fallback
+                    if not self._fts_coverage_complete(conn):
+                        return None  # stale/incomplete coverage: scan fallback
+                    rows = conn.execute(
+                        "SELECT ref_id FROM file_fts WHERE file_fts MATCH ?"
+                        " ORDER BY bm25(file_fts)",
+                        (query,),
+                    ).fetchall()
+                    return [str(r[0]) for r in rows]
+                finally:
+                    conn.rollback()
         except sqlite3.OperationalError:
             return None  # malformed query against this build: scan fallback
-        return [str(r[0]) for r in rows]
 
     # -- blobs ------------------------------------------------------------
     def blob_path(self, digest: str) -> Path:
@@ -1026,10 +1057,92 @@ class WorkspaceStore:
         return self._row_checkpoint(row) if row else None
 
     # -- retention / usage / capabilities ----------------------------------
-    def purge_expired(self, *, now: float, checkpoint_cutoff: float) -> dict[str, int]:
+    def pending_blob_deletions(self) -> list[str]:
+        """Digests whose bytes are queued for reclamation, oldest first."""
         self.ensure_schema()
-        counts = {"blobs": 0, "checkpoints": 0}
-        orphan_digests: list[str] = []
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT digest FROM pending_blob_deletions ORDER BY queued_at, digest"
+            ).fetchall()
+        return [str(row["digest"]) for row in rows]
+
+    def _blobs_dir_fd(self, *, create: bool) -> int:
+        state_fd = self._state_dir_fd(create=create)
+        try:
+            return self._open_subdir(state_fd, "blobs", create=create)
+        finally:
+            os.close(state_fd)
+
+    def _scan_orphan_blobs(self, conn: sqlite3.Connection, *, limit: int) -> list[str]:
+        """Managed blob files with no association row, bounded by `limit`.
+
+        Runs while the caller holds the database write lock, so no concurrent
+        `put_blob` can have published a file without its association yet.
+        Symlinks and non-regular names are never candidates (B06).
+        """
+        if limit <= 0:
+            return []
+        try:
+            blobs_fd = self._blobs_dir_fd(create=False)
+        except OSError:
+            return []
+        found: list[str] = []
+        try:
+            for prefix in sorted(os.listdir(blobs_fd)):
+                if len(found) >= limit:
+                    break
+                if len(prefix) != 2 or any(c not in "0123456789abcdef" for c in prefix):
+                    continue
+                try:
+                    sub_fd = os.open(prefix, self._DIR_FLAGS, dir_fd=blobs_fd)
+                except OSError:
+                    continue  # symlinked/tampered shard: never descended
+                try:
+                    for name in sorted(os.listdir(sub_fd)):
+                        if len(found) >= limit:
+                            break
+                        if (
+                            len(name) != 64
+                            or not name.startswith(prefix)
+                            or any(c not in "0123456789abcdef" for c in name)
+                        ):
+                            continue
+                        try:
+                            st = os.stat(name, dir_fd=sub_fd, follow_symlinks=False)
+                        except OSError:
+                            continue
+                        if not stat_module.S_ISREG(st.st_mode):
+                            continue
+                        referenced = (
+                            conn.execute(
+                                "SELECT 1 FROM blob_refs WHERE digest=? LIMIT 1", (name,)
+                            ).fetchone()
+                            or conn.execute(
+                                "SELECT 1 FROM blobs WHERE digest=? LIMIT 1", (name,)
+                            ).fetchone()
+                        )
+                        if referenced is None:
+                            found.append(name)
+                finally:
+                    os.close(sub_fd)
+        finally:
+            os.close(blobs_fd)
+        return found
+
+    def purge_expired(
+        self, *, now: float, checkpoint_cutoff: float, max_reconcile: int = 256
+    ) -> dict[str, int]:
+        """Expire associations/checkpoints, then reclaim unreferenced bytes.
+
+        The retention transaction is durable before any unlink. Digests whose
+        bytes could not be reclaimed stay in `pending_blob_deletions`, so an
+        interrupted or failed cleanup is discovered again by the next purge
+        (D02). A bounded directory reconciliation also finds blob files left
+        by an interrupted publication. Counts distinguish reclaimed bytes
+        (`blobs`) from cleanup still pending (`pending_blobs`).
+        """
+        self.ensure_schema()
+        counts = {"blobs": 0, "pending_blobs": 0, "checkpoints": 0}
         with self._connect() as conn:
             try:
                 conn.execute("BEGIN IMMEDIATE")
@@ -1039,8 +1152,22 @@ class WorkspaceStore:
                 rows = conn.execute(
                     "SELECT digest FROM blobs WHERE digest NOT IN (SELECT digest FROM blob_refs)"
                 ).fetchall()
-                orphan_digests = [str(row["digest"]) for row in rows]
+                queued_at = time.time()
+                for row in rows:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO pending_blob_deletions(digest, queued_at)"
+                        " VALUES(?,?)",
+                        (str(row["digest"]), queued_at),
+                    )
                 conn.execute("DELETE FROM blobs WHERE digest NOT IN (SELECT digest FROM blob_refs)")
+                # Discover managed files with no association at all (crash
+                # between file publication and association commit).
+                for digest in self._scan_orphan_blobs(conn, limit=max_reconcile):
+                    conn.execute(
+                        "INSERT OR IGNORE INTO pending_blob_deletions(digest, queued_at)"
+                        " VALUES(?,?)",
+                        (digest, queued_at),
+                    )
                 cur = conn.execute(
                     "DELETE FROM checkpoints WHERE created_at<?", (checkpoint_cutoff,)
                 )
@@ -1049,22 +1176,31 @@ class WorkspaceStore:
             except BaseException:
                 conn.rollback()
                 raise
-        # C04: bytes are unlinked only after the retention transaction is
-        # durable, and each unlink re-checks under the write lock that no
-        # association (including one committed concurrently) references the
-        # digest. A crash here merely leaves an orphan file.
-        counts["blobs"] = len(orphan_digests)
-        for digest in orphan_digests:
-            self._unlink_orphan_blob(digest)
+        # Bytes are unlinked only after the retention transaction is durable,
+        # and each unlink re-checks under the write lock that no association
+        # (including one committed concurrently) references the digest.
+        for digest in self.pending_blob_deletions():
+            if self._unlink_orphan_blob(digest) == "reclaimed":
+                counts["blobs"] += 1
+        counts["pending_blobs"] = len(self.pending_blob_deletions())
         return counts
 
-    def _unlink_orphan_blob(self, digest: str) -> None:
-        """Unlink one unreferenced blob under the DB write lock (best effort)."""
+    def _unlink_orphan_blob(self, digest: str) -> str:
+        """Resolve one queued deletion under the DB write lock.
+
+        Returns "reclaimed" when the bytes are unlinked or already absent,
+        "resolved" when the digest became legitimately referenced again, and
+        "pending" when unsafe or failed cleanup must stay visible to a later
+        purge.
+        """
         try:
             self.blob_path(digest)  # validate format before any unlink
             sub_fd = self._open_blob_subdir(digest, create=False)
+        except FileNotFoundError:
+            self._clear_pending_blob(digest)  # bytes already gone
+            return "reclaimed"
         except (OSError, ValueError):
-            return  # tampered row/subdir: never unlink outside blobs dir
+            return "pending"  # tampered path: never unlink, keep it visible
         try:
             with self._connect() as conn:
                 try:
@@ -1078,26 +1214,37 @@ class WorkspaceStore:
                         ).fetchone()
                     )
                     if referenced is not None:
-                        conn.rollback()
-                        return
+                        # A concurrent retain made the bytes valid again.
+                        conn.execute("DELETE FROM pending_blob_deletions WHERE digest=?", (digest,))
+                        conn.commit()
+                        return "resolved"
                     try:
                         st = os.stat(digest, dir_fd=sub_fd, follow_symlinks=False)
                     except FileNotFoundError:
                         st = None
                     # Unlink regular files dirfd-relatively only; a planted
                     # symlink is left in place, never followed.
-                    if st is not None and stat_module.S_ISREG(st.st_mode):
+                    if st is not None:
+                        if not stat_module.S_ISREG(st.st_mode):
+                            conn.rollback()
+                            return "pending"
                         os.unlink(digest, dir_fd=sub_fd)
+                    conn.execute("DELETE FROM pending_blob_deletions WHERE digest=?", (digest,))
                     conn.commit()
+                    return "reclaimed"
                 except BaseException:
                     conn.rollback()
                     raise
         except OSError:
-            # Reclamation failure leaves an orphan file; associations are
-            # already gone and no valid reference depends on it.
-            return
+            # Reclamation failure stays queued for the next purge.
+            return "pending"
         finally:
             os.close(sub_fd)
+
+    def _clear_pending_blob(self, digest: str) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM pending_blob_deletions WHERE digest=?", (digest,))
+            conn.commit()
 
     def record_usage(self, payload: dict[str, object]) -> None:
         self.ensure_schema()
@@ -1107,6 +1254,23 @@ class WorkspaceStore:
                 (json.dumps(payload, sort_keys=True), time.time()),
             )
             conn.commit()
+
+    def list_usage_events(self, *, kind: str | None = None) -> list[dict[str, object]]:
+        """Recorded payloads, optionally filtered by their `kind` field."""
+        self.ensure_schema()
+        with self._connect() as conn:
+            rows = conn.execute("SELECT payload_json FROM usage_events ORDER BY id").fetchall()
+        events: list[dict[str, object]] = []
+        for row in rows:
+            try:
+                payload = json.loads(row["payload_json"])
+            except (json.JSONDecodeError, TypeError):
+                continue
+            if not isinstance(payload, dict):
+                continue
+            if kind is None or payload.get("kind") == kind:
+                events.append(payload)
+        return events
 
     def upsert_capability(
         self, *, harness: str, version: str, surface: str, operation: str, state: str, evidence: str
