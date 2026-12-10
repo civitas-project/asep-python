@@ -143,7 +143,7 @@ def build_parser() -> argparse.ArgumentParser:
         required=True,
         help="authorized upstream chat-completions URL (the only forwarding target)",
     )
-    p.add_argument("--host", default="127.0.0.1", help="local bind address")
+    p.add_argument("--host", default="127.0.0.1", help="local loopback bind address")
     p.add_argument("--port", type=int, default=8765)
     p.add_argument(
         "--optimize",
@@ -151,11 +151,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="enable the existing tool-output reduction (requires recovery in --workspace)",
     )
     p.add_argument(
+        "--recovery-surface",
+        choices=["mcp", "cli"],
+        default=None,
+        help="authorized agent recovery surface in the same workspace (required with --optimize)",
+    )
+    p.add_argument(
         "--record",
         default=None,
         help="append capability-aware measurement records (JSONL, no content or credentials)",
     )
     p.add_argument("--timeout", type=float, default=60.0, help="upstream timeout seconds")
+    p.add_argument(
+        "--stream-idle-timeout",
+        type=float,
+        default=None,
+        help="streaming inactivity timeout seconds (default 300)",
+    )
+    p.add_argument("--max-request-bytes", type=int, default=None)
+    p.add_argument("--max-response-bytes", type=int, default=None)
 
     # internal bridge transports (not public model tools)
     p = sub.add_parser("filter-output", help=argparse.SUPPRESS)
@@ -401,6 +415,15 @@ def _cmd_hook(args: argparse.Namespace) -> int:
 def _cmd_intercept(args: argparse.Namespace) -> int:
     from asep.interceptor import InterceptorConfig, run_interceptor
 
+    options: dict[str, Any] = {}
+    if args.recovery_surface is not None:
+        options["recovery_surface"] = args.recovery_surface
+    if args.stream_idle_timeout is not None:
+        options["stream_idle_timeout_seconds"] = args.stream_idle_timeout
+    if args.max_request_bytes is not None:
+        options["max_request_bytes"] = args.max_request_bytes
+    if args.max_response_bytes is not None:
+        options["max_response_bytes"] = args.max_response_bytes
     try:
         config = InterceptorConfig(
             upstream_url=args.upstream,
@@ -410,6 +433,7 @@ def _cmd_intercept(args: argparse.Namespace) -> int:
             optimize=args.optimize,
             record_path=Path(args.record) if args.record else None,
             timeout_seconds=args.timeout,
+            **options,
         )
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)

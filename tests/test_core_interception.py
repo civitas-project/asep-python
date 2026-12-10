@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 from asep.core.interception import (
     already_transformed,
     classify_chat_request,
@@ -205,3 +207,105 @@ def test_interception_measurement_never_claims_task_level_consumption() -> None:
     assert isinstance(classes, dict)
     assert classes["provider_usage"] == MeasurementClass.UNAVAILABLE.value
     assert classes["request_bytes"] == MeasurementClass.EXACT_BYTES.value
+
+
+# -- I03/I05 hardening -------------------------------------------------------
+def test_provider_usage_rejects_negative_and_malformed_quantities() -> None:
+    usage = openai_provider_usage(
+        {"prompt_tokens": -1, "completion_tokens": "10", "total_tokens": 9},
+        provider="p",
+        request_id="r",
+        attempt_id="1",
+    )
+    assert usage is not None
+    assert usage.input_tokens is None
+    assert usage.output_tokens is None
+    assert usage.diagnosis == "malformed"
+    assert usage.single_count_total() is None
+
+
+def test_provider_usage_detects_total_contradiction() -> None:
+    usage = openai_provider_usage(
+        {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 99},
+        provider="p",
+        request_id="r",
+        attempt_id="1",
+    )
+    assert usage is not None
+    assert usage.diagnosis == "contradicted"
+    assert usage.single_count_total() is None
+
+
+def test_provider_usage_detects_subset_contradictions() -> None:
+    cache = openai_provider_usage(
+        {
+            "prompt_tokens": 10,
+            "completion_tokens": 2,
+            "prompt_tokens_details": {"cached_tokens": 11},
+        },
+        provider="p",
+        request_id="r",
+        attempt_id="1",
+    )
+    assert cache is not None and cache.diagnosis == "contradicted"
+    reasoning = openai_provider_usage(
+        {
+            "prompt_tokens": 10,
+            "completion_tokens": 2,
+            "completion_tokens_details": {"reasoning_tokens": 3},
+        },
+        provider="p",
+        request_id="r",
+        attempt_id="1",
+    )
+    assert reasoning is not None and reasoning.diagnosis == "contradicted"
+
+
+def test_provider_usage_does_not_retain_arbitrary_payload() -> None:
+    usage = openai_provider_usage(
+        {
+            "prompt_tokens": 3,
+            "completion_tokens": 2,
+            "total_tokens": 5,
+            "secret_extra": "sk-live-123",
+            "prompt": "hello",
+        },
+        provider="p",
+        request_id="r",
+        attempt_id="1",
+    )
+    assert usage is not None
+    dumped = json.dumps(usage.to_dict())
+    assert "sk-live-123" not in dumped
+    assert "hello" not in dumped
+
+
+def test_unknown_semantics_never_combine_components() -> None:
+    usage = openai_provider_usage(
+        {"prompt_tokens": 10, "completion_tokens": 5},
+        provider="p",
+        request_id="r",
+        attempt_id="1",
+        semantics="unknown",
+    )
+    assert usage is not None
+    assert usage.cached_subset_of_input is None
+    assert usage.reasoning_subset_of_output is None
+    assert usage.single_count_total() is None
+
+
+def test_contradiction_is_not_silently_normalized() -> None:
+    usage = openai_provider_usage(
+        {
+            "prompt_tokens": 10,
+            "completion_tokens": 5,
+            "total_tokens": 15,
+            "prompt_tokens_details": {"cached_tokens": 4},
+        },
+        provider="p",
+        request_id="r",
+        attempt_id="1",
+    )
+    assert usage is not None
+    assert usage.diagnosis == "consistent"
+    assert usage.single_count_total() == 15

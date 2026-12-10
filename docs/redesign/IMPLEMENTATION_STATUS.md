@@ -458,3 +458,49 @@ estimates, not savings evidence.
 - AC-14 remains **EXPERIMENTAL**. Provider usage observed by the interceptor
   is not verified complete task-level consumption.
 - Historical pilot artifacts were not modified. No commit or push.
+
+## Request interception hardening (2026-12-10, baseline `8a13ed4`)
+
+Material defects in the new interception boundary were closed without
+reopening core stabilization. Each confirmed defect was reproduced before the
+fix and covered by a regression test; synthetic local upstream fixtures only,
+no live model request.
+
+| Item | Status | What changed / evidence |
+|---|---|---|
+| I01 agent-accessible recovery | PASS (fixture) | Reduction now requires explicit `--recovery-surface {mcp,cli}`. A synthetic probe is retained and recovered byte-exactly through the same workspace boundary before any transform; every reduced tool message is re-recovered and compared before exposure. Unknown/failed recovery preserves the original. No HTTP blob-retrieval endpoint was added |
+| I02 authorization and retention | PASS | Loopback-only binds (non-loopback rejected), explicit upstream, workspace-bound retention, `--optimize` requires workspace + recovery surface, sensitive-output bypass preserved. Client/workspace/retention boundaries documented in `ARCHITECTURE.md` §7.4 and `CAPABILITY_MATRIX.md` |
+| I03 measurement privacy | PASS | Arbitrary provider usage objects are no longer retained; only named numeric components, subset flags, diagnosis and provenance are persisted. Correlation IDs accept a bounded safe charset only, otherwise a generated ID is used. Records contain no headers, prompts or tool text |
+| I04 streaming correctness | PASS | Streams are classified `complete`, `incomplete`, `upstream_error`, `client_cancelled` or `client_disconnected`. A terminal signal (`[DONE]` or `finish_reason`) is required for `complete`; interrupted streams keep partial byte counts and are never complete. Upstream close is verified on disconnect |
+| I05 provider usage integrity | PASS | Negative/non-integer quantities are rejected as malformed; total/component and subset contradictions are detected; unknown semantics never combine components; missing components stay `None`. Contradictory data never yields a total |
+| I06 interception overhead | PASS | Latency is split into classification, optimization+retention, upstream response, streaming duration and total lifecycle. Timing starts before body parsing/optimization, so total includes optimization work |
+| I07 HTTP resource/protocol handling | PASS | End-to-end headers preserve multiplicity; framing headers are re-derived (content-length only for buffered bodies); buffered responses are bounded during read; streaming uses a configured idle timeout; upstream cleanup is verified on normal, error, cancellation and pre-iteration paths. Single upstream, no redirects/retries/ambient proxy preserved |
+
+F-I01–F-I07 evidence now includes the hardening tests above:
+`tests/test_interceptor.py` (I01, I02, I03, I04, I06, I07) and
+`tests/test_core_interception.py` (I03, I05).
+
+- Gates: locked sync 0; ruff check/format 0 (79 files); mypy strict 0
+  (19 source files); **521 collected, all passed**, branch coverage 83%;
+  `pip-audit` 0; `uv build` 0.
+- Installed-distribution verification: wheel installed in an isolated venv;
+  `asep intercept --help` 0; loopback smoke through the installed CLI against
+  a local mock upstream relayed the response, preserved duplicate headers,
+  forwarded the authorization header, and wrote a private measurement record
+  with normalized provider usage and latency buckets.
+- Verified runtime capabilities: non-streaming and SSE relay, stream outcome
+  classification, bounded request/response observation, disconnect
+  cancellation and cleanup, provider usage normalization/integrity,
+  workspace recovery probe and exact post-transform recovery, latency
+  buckets, duplicate header preservation.
+- Unsupported configurations (rejected): non-loopback bind; upstream with
+  embedded credentials, query or fragment; `--optimize` without workspace or
+  recovery surface; unknown recovery surface; multiple upstreams or other
+  API protocols.
+- Remaining compatibility limitations: harness endpoint support is required
+  and not auto-configured; the harness's actual access to the recovery
+  surface is an operator assertion (only the ASEP side is probed); HTTP
+  clients are per-request; provider-reported usage is not verified
+  task-level consumption; live harness integration is UNKNOWN.
+- AC-14 remains **EXPERIMENTAL**. No live model request, no global harness
+  configuration change, no commit or push.

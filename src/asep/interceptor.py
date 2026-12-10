@@ -24,8 +24,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import copy
+import ipaddress
 import json
 import logging
+import re
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
@@ -37,7 +39,7 @@ from urllib.parse import urlsplit
 import httpx2
 import uvicorn
 from starlette.applications import Starlette
-from starlette.requests import Request
+from starlette.requests import ClientDisconnect, Request
 from starlette.responses import Response, StreamingResponse
 from starlette.routing import Route
 from starlette.types import Receive, Scope, Send
@@ -62,7 +64,9 @@ from asep.core.measurement import (
 LOG = logging.getLogger("asep.interceptor")
 
 CHAT_COMPLETION_PATHS = frozenset({"/v1/chat/completions", "/chat/completions"})
+RECOVERY_SURFACES = frozenset({"mcp", "cli"})
 DEFAULT_MAX_REQUEST_BYTES = 32 * 1024 * 1024
+DEFAULT_MAX_RESPONSE_BYTES = 32 * 1024 * 1024
 DEFAULT_MAX_SSE_LINE_BYTES = 1024 * 1024
 _HOP_BY_HOP = frozenset(
     {
@@ -78,12 +82,25 @@ _HOP_BY_HOP = frozenset(
 )
 # Never forwarded from the client, never derived from the client request.
 _REQUEST_DROP = _HOP_BY_HOP | {"host", "content-length", "accept-encoding"}
-# describe the wire framing httpx already decoded; forwarding them would lie.
+# Describe the wire framing httpx already decoded; forwarding them would lie.
 _RESPONSE_DROP = _HOP_BY_HOP | {"content-length", "content-encoding"}
 
 
 class ClientDisconnected(Exception):
     """The requesting client went away before an upstream reply arrived."""
+
+
+class ResponseTooLarge(Exception):
+    """The upstream response exceeded the configured observation bound."""
+
+
+def _is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 @dataclass(frozen=True)
@@ -93,9 +110,12 @@ class InterceptorConfig:
     port: int = 8765
     workspace: Path | None = None
     optimize: bool = False
+    recovery_surface: str | None = None
     record_path: Path | None = None
     timeout_seconds: float = 60.0
+    stream_idle_timeout_seconds: float = 300.0
     max_request_bytes: int = DEFAULT_MAX_REQUEST_BYTES
+    max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES
 
     def __post_init__(self) -> None:
         parts = urlsplit(self.upstream_url)
@@ -109,15 +129,27 @@ class InterceptorConfig:
             raise ValueError("upstream URL must not carry a query or fragment")
         if not (0 <= self.port <= 65535):
             raise ValueError("port must be within 0..65535")
+        if not _is_loopback(self.host):
+            raise ValueError("only loopback binds are supported (127.0.0.0/8, ::1, localhost)")
         if self.timeout_seconds <= 0:
             raise ValueError("timeout must be positive")
+        if self.stream_idle_timeout_seconds <= 0:
+            raise ValueError("stream idle timeout must be positive")
         if self.max_request_bytes <= 0:
             raise ValueError("max_request_bytes must be positive")
+        if self.max_response_bytes <= 0:
+            raise ValueError("max_response_bytes must be positive")
+        if self.recovery_surface is not None and self.recovery_surface not in RECOVERY_SURFACES:
+            raise ValueError(f"unsupported recovery surface: {self.recovery_surface}")
         if self.optimize:
             if self.workspace is None:
                 raise ValueError("optimization requires an authorized workspace")
             if not self.workspace.is_dir():
                 raise ValueError(f"workspace is not a directory: {self.workspace}")
+            if self.recovery_surface is None:
+                raise ValueError(
+                    "optimization requires an authorized recovery surface (mcp or cli)"
+                )
 
 
 def _error_body(message: str, *, error_type: str, code: str) -> dict[str, object]:
@@ -132,22 +164,27 @@ def _error_response(status_code: int, message: str, *, error_type: str, code: st
     )
 
 
-def _upstream_request_headers(request: Request) -> dict[str, str]:
-    headers: dict[str, str] = {}
+def _upstream_request_headers(request: Request) -> list[tuple[str, str]]:
+    headers: list[tuple[str, str]] = []
     for key, value in request.headers.items():
         if key.lower() in _REQUEST_DROP:
             continue
-        headers[key] = value
+        headers.append((key, value))
     return headers
 
 
-def _downstream_response_headers(headers: httpx2.Headers) -> dict[str, str]:
-    forwarded: dict[str, str] = {}
-    for key, value in headers.multi_items():
-        if key.lower() in _RESPONSE_DROP:
-            continue
-        forwarded[key] = value
-    return forwarded
+def _downstream_raw_headers(
+    headers: httpx2.Headers, *, content_length: int | None
+) -> list[tuple[bytes, bytes]]:
+    """End-to-end headers with multiplicity preserved (no framing headers)."""
+    raw: list[tuple[bytes, bytes]] = [
+        (key.lower().encode("latin-1"), value.encode("latin-1"))
+        for key, value in headers.multi_items()
+        if key.lower() not in _RESPONSE_DROP
+    ]
+    if content_length is not None:
+        raw.append((b"content-length", str(content_length).encode("ascii")))
+    return raw
 
 
 class SseUsageObserver:
@@ -161,6 +198,7 @@ class SseUsageObserver:
         self._buffer = b""
         self._max_line_bytes = max_line_bytes
         self._usage: Mapping[str, object] | None = None
+        self._terminal = False
         self._stopped = False
 
     def feed(self, chunk: bytes) -> None:
@@ -184,7 +222,10 @@ class SseUsageObserver:
         if not stripped.startswith(b"data:"):
             return
         data = stripped[5:].strip()
-        if not data or data == b"[DONE]":
+        if not data:
+            return
+        if data == b"[DONE]":
+            self._terminal = True
             return
         try:
             parsed = json.loads(data)
@@ -194,10 +235,20 @@ class SseUsageObserver:
             usage = parsed.get("usage")
             if isinstance(usage, Mapping):
                 self._usage = usage
+            choices = parsed.get("choices")
+            if isinstance(choices, list):
+                for choice in choices:
+                    if isinstance(choice, Mapping) and choice.get("finish_reason"):
+                        self._terminal = True
 
     @property
     def usage(self) -> Mapping[str, object] | None:
         return self._usage
+
+    @property
+    def complete(self) -> bool:
+        """A terminal SSE signal was observed; absence is never completion."""
+        return self._terminal
 
 
 class _RelayStreamingResponse(StreamingResponse):
@@ -209,7 +260,7 @@ class _RelayStreamingResponse(StreamingResponse):
         *,
         status_code: int,
         headers: Mapping[str, str],
-        cleanup: Callable[[str | None], Awaitable[None]],
+        cleanup: Callable[[str], Awaitable[None]],
     ) -> None:
         super().__init__(content, status_code=status_code, headers=headers)
         self._cleanup = cleanup
@@ -220,14 +271,65 @@ class _RelayStreamingResponse(StreamingResponse):
         except asyncio.CancelledError:
             await self._cleanup("client_cancelled")
             raise
-        except OSError:
+        except (OSError, ClientDisconnect):
             await self._cleanup("client_disconnected")
             raise
         except BaseException:
             await self._cleanup("stream_aborted")
             raise
         else:
-            await self._cleanup(None)
+            await self._cleanup("complete")
+
+
+@dataclass
+class _Timing:
+    """One interception lifecycle, measured with a monotonic clock."""
+
+    started: float
+    classification_ms: int | None = None
+    optimization_ms: int | None = None
+    upstream_latency_ms: int | None = None
+    streaming_ms: int | None = None
+
+    def total_ms(self) -> int:
+        return _elapsed_ms(self.started)
+
+
+def _elapsed_ms(started: float) -> int:
+    return max(0, int((time.monotonic() - started) * 1000))
+
+
+@dataclass(frozen=True)
+class RecoveryBoundary:
+    surface: str
+    workspace_id: str
+    verified: bool
+    detail: str
+
+
+def verify_recovery_boundary(service: AsepService, *, surface: str) -> RecoveryBoundary:
+    """Prove exact recovery through the same authorized workspace boundary.
+
+    A synthetic probe (no user data) is retained, recovered and compared
+    byte-exactly. This verifies the ASEP side of the declared agent recovery
+    surface; the harness's own access to that surface remains an explicit
+    operator declaration, not something the interceptor can observe.
+    """
+    probe = f"asep-recovery-probe:{uuid.uuid4().hex}".encode()
+    digest = service.store.put_blob(
+        probe,
+        ref_id="interceptor-probe",
+        relpath="<interceptor-probe>",
+        expires_at=time.time() + 60.0,
+    )
+    result = service.recover(f"blob:{digest}")
+    verified = result.status == "ok" and result.data == probe
+    return RecoveryBoundary(
+        surface=surface,
+        workspace_id=service.scope.workspace_id,
+        verified=verified,
+        detail=result.status,
+    )
 
 
 class RequestInterceptor:
@@ -244,6 +346,7 @@ class RequestInterceptor:
         self._transport = transport
         self._service = service
         self._optimize_lock = asyncio.Lock()
+        self._recovery_boundary: RecoveryBoundary | None = None
 
     # -- app -----------------------------------------------------------------
     def app(self) -> Starlette:
@@ -257,7 +360,7 @@ class RequestInterceptor:
         timeout = (
             httpx2.Timeout(
                 connect=self.config.timeout_seconds,
-                read=None,
+                read=self.config.stream_idle_timeout_seconds,
                 write=self.config.timeout_seconds,
                 pool=self.config.timeout_seconds,
             )
@@ -273,6 +376,7 @@ class RequestInterceptor:
 
     # -- request handling ----------------------------------------------------
     async def chat_completions(self, request: Request) -> Response:
+        timing = _Timing(started=time.monotonic())
         body = await _read_bounded(request, self.config.max_request_bytes)
         if body is None:
             return _error_response(
@@ -281,18 +385,15 @@ class RequestInterceptor:
                 error_type="invalid_request_error",
                 code="request_too_large",
             )
-        request_id = _bounded_id(request.headers.get("x-request-id")) or (
-            f"asep-{uuid.uuid4().hex}"
-        )
+        request_id = _safe_request_id(request.headers.get("x-request-id"))
         parsed = _parse_json_object(body)
         stream = bool(parsed.get("stream")) if parsed is not None else False
         optimized = 0
         bypassed = 0
         forward_body = body
         if self.config.optimize and parsed is not None:
-            forward_body, optimized, bypassed = await self._optimize(parsed, body)
+            forward_body, optimized, bypassed = await self._optimize(parsed, body, timing)
         original_request_bytes = exact_bytes(body)
-        started = time.monotonic()
         try:
             if stream:
                 return await self._forward_streaming(
@@ -300,7 +401,7 @@ class RequestInterceptor:
                     forward_body,
                     request_id=request_id,
                     original_request_bytes=original_request_bytes,
-                    started=started,
+                    timing=timing,
                     optimized=optimized,
                     bypassed=bypassed,
                 )
@@ -309,7 +410,7 @@ class RequestInterceptor:
                 forward_body,
                 request_id=request_id,
                 original_request_bytes=original_request_bytes,
-                started=started,
+                timing=timing,
                 optimized=optimized,
                 bypassed=bypassed,
             )
@@ -320,10 +421,11 @@ class RequestInterceptor:
                     stream=stream,
                     request_body=forward_body,
                     original_request_bytes=original_request_bytes,
-                    started=started,
+                    timing=timing,
                     optimized=optimized,
                     bypassed=bypassed,
                     error="client_disconnected",
+                    stream_outcome="client_disconnected" if stream else None,
                 )
             )
             return Response(status_code=499)
@@ -335,7 +437,7 @@ class RequestInterceptor:
         *,
         request_id: str,
         original_request_bytes: int,
-        started: float,
+        timing: _Timing,
         optimized: int,
         bypassed: int,
     ) -> Response:
@@ -346,15 +448,29 @@ class RequestInterceptor:
                 request_id=request_id,
                 request_body=body,
                 original_request_bytes=original_request_bytes,
-                started=started,
+                timing=timing,
                 optimized=optimized,
                 bypassed=bypassed,
                 **fields,
             )
 
         async with self._client(streaming=False) as client:
+            upstream_request = client.build_request(
+                "POST", self.config.upstream_url, content=body, headers=headers
+            )
+            upstream: httpx2.Response | None = None
+            upstream_started = time.monotonic()
             try:
-                upstream = await self._post_with_disconnect(client, request, body, headers)
+                upstream = await self._send_with_disconnect(client, upstream_request, request)
+                content = await _read_response_bounded(upstream, self.config.max_response_bytes)
+            except ResponseTooLarge:
+                self._record(measure(stream=False, error="response_too_large"))
+                return _error_response(
+                    502,
+                    "authorized upstream response exceeds the observation bound",
+                    error_type="upstream_error",
+                    code="upstream_response_too_large",
+                )
             except httpx2.HTTPError as exc:
                 self._record(measure(stream=False, error=type(exc).__name__))
                 return _error_response(
@@ -363,7 +479,11 @@ class RequestInterceptor:
                     error_type="upstream_error",
                     code=type(exc).__name__,
                 )
-            content = upstream.content
+            finally:
+                timing.upstream_latency_ms = _elapsed_ms(upstream_started)
+                if upstream is not None:
+                    await _close_quietly(upstream)
+            assert upstream is not None
             provider_usage = self._provider_usage(usage_from_body(content), request_id, upstream)
             self._record(
                 measure(
@@ -373,11 +493,11 @@ class RequestInterceptor:
                     provider_usage=provider_usage,
                 )
             )
-            return Response(
-                content=content,
-                status_code=upstream.status_code,
-                headers=_downstream_response_headers(upstream.headers),
+            response = Response(content=content, status_code=upstream.status_code)
+            response.raw_headers = _downstream_raw_headers(
+                upstream.headers, content_length=len(content)
             )
+            return response
 
     async def _forward_streaming(
         self,
@@ -386,7 +506,7 @@ class RequestInterceptor:
         *,
         request_id: str,
         original_request_bytes: int,
-        started: float,
+        timing: _Timing,
         optimized: int,
         bypassed: int,
     ) -> Response:
@@ -397,7 +517,7 @@ class RequestInterceptor:
                 request_id=request_id,
                 request_body=body,
                 original_request_bytes=original_request_bytes,
-                started=started,
+                timing=timing,
                 optimized=optimized,
                 bypassed=bypassed,
                 **fields,
@@ -407,6 +527,7 @@ class RequestInterceptor:
         upstream_request = client.build_request(
             "POST", self.config.upstream_url, content=body, headers=headers
         )
+        upstream_started = time.monotonic()
         try:
             upstream = await self._send_with_disconnect(client, upstream_request, request)
         except ClientDisconnected:
@@ -414,13 +535,16 @@ class RequestInterceptor:
             raise
         except httpx2.HTTPError as exc:
             await _close_quietly(client)
-            self._record(measure(stream=True, error=type(exc).__name__))
+            self._record(
+                measure(stream=True, error=type(exc).__name__, stream_outcome="upstream_error")
+            )
             return _error_response(
                 502,
                 "authorized upstream request failed",
                 error_type="upstream_error",
                 code=type(exc).__name__,
             )
+        timing.upstream_latency_ms = _elapsed_ms(upstream_started)
         if upstream.status_code >= 400:
             # Error envelopes are ordinary JSON even for streaming requests:
             # relay status, headers and body exactly instead of a fake stream.
@@ -429,7 +553,9 @@ class RequestInterceptor:
             except httpx2.HTTPError as exc:
                 await _close_quietly(upstream)
                 await _close_quietly(client)
-                self._record(measure(stream=True, error=type(exc).__name__))
+                self._record(
+                    measure(stream=True, error=type(exc).__name__, stream_outcome="upstream_error")
+                )
                 return _error_response(
                     502,
                     "authorized upstream request failed",
@@ -445,18 +571,19 @@ class RequestInterceptor:
                     response_body=content,
                     status_code=upstream.status_code,
                     provider_usage=provider_usage,
+                    stream_outcome="error_response",
                 )
             )
-            return Response(
-                content=content,
-                status_code=upstream.status_code,
-                headers=_downstream_response_headers(upstream.headers),
+            response = Response(content=content, status_code=upstream.status_code)
+            response.raw_headers = _downstream_raw_headers(
+                upstream.headers, content_length=len(content)
             )
+            return response
 
         observer = SseUsageObserver()
         state = {"response_bytes": 0, "finalized": False}
 
-        async def finalize(error: str | None) -> None:
+        async def finalize(outcome: str, error: str | None = None) -> None:
             if state["finalized"]:
                 return
             state["finalized"] = True
@@ -470,11 +597,13 @@ class RequestInterceptor:
                     response_bytes=state["response_bytes"],
                     status_code=upstream.status_code,
                     provider_usage=provider_usage,
-                    error=error,
+                    stream_outcome=outcome,
+                    error=error or ("incomplete_stream" if outcome == "incomplete" else None),
                 )
             )
 
         async def relay() -> AsyncIterator[bytes]:
+            stream_started = time.monotonic()
             cancelled = False
             error: str | None = None
             try:
@@ -488,14 +617,25 @@ class RequestInterceptor:
             except httpx2.HTTPError as exc:
                 error = type(exc).__name__
             finally:
-                await finalize("client_cancelled" if cancelled else error)
+                timing.streaming_ms = _elapsed_ms(stream_started)
+                if cancelled:
+                    outcome = "client_cancelled"
+                elif error is not None:
+                    outcome = "upstream_error"
+                elif observer.complete:
+                    outcome = "complete"
+                else:
+                    outcome = "incomplete"
+                await finalize(outcome, error)
 
-        return _RelayStreamingResponse(
+        response = _RelayStreamingResponse(
             relay(),
             status_code=upstream.status_code,
-            headers=_downstream_response_headers(upstream.headers),
+            headers={},
             cleanup=finalize,
         )
+        response.raw_headers = _downstream_raw_headers(upstream.headers, content_length=None)
+        return response
 
     async def _send_with_disconnect(
         self,
@@ -519,31 +659,6 @@ class RequestInterceptor:
                 with contextlib.suppress(asyncio.CancelledError):
                     await disconnect
 
-    async def _post_with_disconnect(
-        self,
-        client: httpx2.AsyncClient,
-        request: Request,
-        body: bytes,
-        headers: Mapping[str, str],
-    ) -> httpx2.Response:
-        post = asyncio.create_task(
-            client.post(self.config.upstream_url, content=body, headers=dict(headers))
-        )
-        disconnect = asyncio.create_task(_wait_for_disconnect(request))
-        try:
-            done, _ = await asyncio.wait({post, disconnect}, return_when=asyncio.FIRST_COMPLETED)
-            if post in done:
-                return post.result()
-            post.cancel()
-            with contextlib.suppress(asyncio.CancelledError, httpx2.HTTPError):
-                await post
-            raise ClientDisconnected
-        finally:
-            disconnect.cancel()
-            if not disconnect.done():
-                with contextlib.suppress(asyncio.CancelledError):
-                    await disconnect
-
     # -- optimization --------------------------------------------------------
     def _service_instance(self) -> AsepService:
         if self._service is None:
@@ -551,44 +666,99 @@ class RequestInterceptor:
             self._service = AsepService(self.config.workspace, snapshot_blobs=True)
         return self._service
 
-    async def _optimize(self, payload: dict[str, Any], original: bytes) -> tuple[bytes, int, int]:
+    async def _recovery_ready(self) -> bool:
+        """Prove exact recovery once before any tool message is transformed.
+
+        Unknown recovery capability preserves the original: it never
+        transforms on the strength of snapshot retention alone.
+        """
+        if self._recovery_boundary is not None:
+            return self._recovery_boundary.verified
+        surface = self.config.recovery_surface or "unknown"
+        async with self._optimize_lock:
+            if self._recovery_boundary is None:
+                try:
+                    boundary = await asyncio.to_thread(
+                        verify_recovery_boundary,
+                        self._service_instance(),
+                        surface=surface,
+                    )
+                except Exception as exc:  # noqa: BLE001 - unknown capability preserves original
+                    LOG.warning("recovery boundary unavailable: %s", type(exc).__name__)
+                    boundary = RecoveryBoundary(
+                        surface=surface, workspace_id="", verified=False, detail="probe_failed"
+                    )
+                self._recovery_boundary = boundary
+                if not boundary.verified:
+                    LOG.warning(
+                        "optimization disabled: recovery boundary not verified (%s)",
+                        boundary.detail,
+                    )
+        return self._recovery_boundary.verified
+
+    async def _recovery_matches(self, ref: object, original: str) -> bool:
+        """Revalidate exact recovery before exposing the reduced view."""
+        if not isinstance(ref, str) or not ref:
+            return False
+        try:
+            result = await asyncio.to_thread(self._service_instance().recover, ref)
+        except Exception:  # noqa: BLE001 - uncertain recovery preserves original
+            return False
+        return result.status == "ok" and result.data == original.encode("utf-8")
+
+    async def _optimize(
+        self, payload: dict[str, Any], original: bytes, timing: _Timing
+    ) -> tuple[bytes, int, int]:
+        classification_started = time.monotonic()
         classification = classify_chat_request(payload)
+        timing.classification_ms = _elapsed_ms(classification_started)
         if not classification.eligible:
+            timing.optimization_ms = 0
             return original, 0, 0
+        if not await self._recovery_ready():
+            timing.optimization_ms = 0
+            return original, 0, len(classification.eligible)
         before = copy.deepcopy(payload)
         messages = payload.get("messages")
         assert isinstance(messages, list)
         origins = tool_origin_index(messages)
         transformed: list[int] = []
         bypassed = 0
-        for index in classification.eligible:
-            message = messages[index]
-            assert isinstance(message, dict)
-            content = message.get("content")
-            if not isinstance(content, str) or already_transformed(content):
-                bypassed += 1
-                continue
-            origin = origins.get(str(message.get("tool_call_id") or ""))
-            status = observable_execution_status(content)
-            if origin is None or status is None:
-                bypassed += 1
-                continue
-            reply = await self._filter(
-                {
-                    "tool": origin.function_name,
-                    "command": origin.command,
-                    "output": content,
-                    "status": status.status,
-                    "exit_code": status.exit_code,
-                    "snapshot_original": True,
-                }
-            )
-            reduced = reply.get("output")
-            if reply.get("action") != "transform" or not isinstance(reduced, str):
-                bypassed += 1
-                continue
-            message["content"] = reduced
-            transformed.append(index)
+        optimization_started = time.monotonic()
+        try:
+            for index in classification.eligible:
+                message = messages[index]
+                assert isinstance(message, dict)
+                content = message.get("content")
+                if not isinstance(content, str) or already_transformed(content):
+                    bypassed += 1
+                    continue
+                origin = origins.get(str(message.get("tool_call_id") or ""))
+                status = observable_execution_status(content)
+                if origin is None or status is None:
+                    bypassed += 1
+                    continue
+                reply = await self._filter(
+                    {
+                        "tool": origin.function_name,
+                        "command": origin.command,
+                        "output": content,
+                        "status": status.status,
+                        "exit_code": status.exit_code,
+                        "snapshot_original": True,
+                    }
+                )
+                reduced = reply.get("output")
+                if reply.get("action") != "transform" or not isinstance(reduced, str):
+                    bypassed += 1
+                    continue
+                if not await self._recovery_matches(reply.get("recover_ref"), content):
+                    bypassed += 1
+                    continue
+                message["content"] = reduced
+                transformed.append(index)
+        finally:
+            timing.optimization_ms = _elapsed_ms(optimization_started)
         if not transformed:
             return original, 0, bypassed
         integrity = verify_optimized_request(before, payload, frozenset(transformed))
@@ -617,7 +787,7 @@ class RequestInterceptor:
         upstream: httpx2.Response,
     ) -> ProviderUsage | None:
         provider = urlsplit(self.config.upstream_url).netloc or "upstream"
-        provider_request_id = _bounded_id(upstream.headers.get("x-request-id")) or request_id
+        provider_request_id = _safe_id(upstream.headers.get("x-request-id")) or request_id
         return openai_provider_usage(
             usage, provider=provider, request_id=provider_request_id, attempt_id="1"
         )
@@ -628,7 +798,7 @@ class RequestInterceptor:
         request_id: str,
         stream: bool,
         request_body: bytes,
-        started: float,
+        timing: _Timing,
         optimized: int,
         bypassed: int,
         original_request_bytes: int | None = None,
@@ -636,6 +806,7 @@ class RequestInterceptor:
         response_bytes: int | None = None,
         status_code: int | None = None,
         provider_usage: ProviderUsage | None = None,
+        stream_outcome: str | None = None,
         error: str | None = None,
     ) -> InterceptionMeasurement:
         measured_bytes = exact_bytes(response_body) if response_body is not None else response_bytes
@@ -659,14 +830,20 @@ class RequestInterceptor:
             provider_usage=provider_usage,
             optimized_messages=optimized,
             bypassed_messages=bypassed,
-            duration_ms=int((time.monotonic() - started) * 1000),
+            classification_ms=timing.classification_ms,
+            optimization_ms=timing.optimization_ms,
+            upstream_latency_ms=timing.upstream_latency_ms,
+            streaming_ms=timing.streaming_ms,
+            total_ms=timing.total_ms(),
+            stream_outcome=stream_outcome,
             error=error,
         )
 
     def _record(self, measurement: InterceptionMeasurement) -> None:
         LOG.info(
             "intercept request_id=%s attempt=%s stream=%s status=%s request_bytes=%d "
-            "response_bytes=%s provider_usage=%s optimized=%d bypassed=%d duration_ms=%s error=%s",
+            "response_bytes=%s provider_usage=%s optimized=%d bypassed=%d "
+            "total_ms=%s outcome=%s error=%s",
             measurement.request_id,
             measurement.attempt_id,
             measurement.stream,
@@ -676,7 +853,8 @@ class RequestInterceptor:
             "reported" if measurement.provider_usage else "unavailable",
             measurement.optimized_messages,
             measurement.bypassed_messages,
-            measurement.duration_ms,
+            measurement.total_ms,
+            measurement.stream_outcome,
             measurement.error,
         )
         if self.config.record_path is None:
@@ -716,11 +894,29 @@ async def _read_bounded(request: Request, limit: int) -> bytes | None:
     return b"".join(chunks)
 
 
-def _bounded_id(value: str | None) -> str | None:
-    if not value:
+_SAFE_ID = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+
+
+def _safe_id(value: str | None) -> str | None:
+    """Accept only bounded correlation identifiers; arbitrary text is dropped."""
+    if not value or not _SAFE_ID.fullmatch(value):
         return None
-    cleaned = "".join(ch for ch in value if ch.isprintable() and ch not in "\r\n")
-    return cleaned[:128] or None
+    return value
+
+
+def _safe_request_id(value: str | None) -> str:
+    return _safe_id(value) or f"asep-{uuid.uuid4().hex}"
+
+
+async def _read_response_bounded(response: httpx2.Response, limit: int) -> bytes:
+    chunks: list[bytes] = []
+    size = 0
+    async for chunk in response.aiter_bytes():
+        size += len(chunk)
+        if size > limit:
+            raise ResponseTooLarge
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def _parse_json_object(body: bytes) -> dict[str, Any] | None:

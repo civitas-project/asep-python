@@ -6,13 +6,17 @@ provider-reported usage. Missing values stay ``None`` (unavailable), never
 zero. An interceptor that only observes API responses cannot establish
 hidden provider-side consumption, so provider-reported usage is not verified
 complete task-level accounting.
+
+Provider usage is kept as explicitly named numeric components only. Arbitrary
+provider payloads are never retained, and contradictory or malformed
+quantities never become a valid total.
 """
 
 from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import StrEnum
 
 
@@ -22,6 +26,17 @@ class MeasurementClass(StrEnum):
     HARNESS_REPORTED = "harness_reported_tokens"
     PROVIDER_REPORTED = "provider_reported_usage"
     UNAVAILABLE = "unavailable"
+
+
+class UsageDiagnosis(StrEnum):
+    """Why a provider usage record can or cannot produce a total."""
+
+    CONSISTENT = "consistent"
+    PARTIAL = "partial"
+    CONTRADICTED = "contradicted"
+    MALFORMED = "malformed"
+    UNVERIFIED = "unverified_semantics"
+    MISSING = "missing"
 
 
 def exact_bytes(data: bytes | str) -> int:
@@ -36,10 +51,13 @@ def estimate_tokens(byte_count: int) -> int:
     return (byte_count + 3) // 4
 
 
-def _int_or_none(value: object) -> int | None:
-    if isinstance(value, bool) or not isinstance(value, int):
-        return None
-    return value
+def _quantity(value: object) -> tuple[int | None, bool]:
+    """(accepted value, malformed). Absent is (None, False); invalid is (None, True)."""
+    if value is None:
+        return None, False
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None, True
+    return value, False
 
 
 def _mapping_or_none(value: object) -> Mapping[str, object] | None:
@@ -48,15 +66,11 @@ def _mapping_or_none(value: object) -> Mapping[str, object] | None:
 
 @dataclass(frozen=True)
 class ProviderUsage:
-    """Provider-reported usage exactly as observed, normalized per semantics.
+    """Provider-reported usage with explicit components and diagnosis.
 
-    Components absent from the provider payload stay ``None``. ``raw`` keeps
-    the provider payload so version-specific fields remain auditable; it holds
-    response-body numbers only, never headers or credentials.
-
-    OpenAI-compatible Chat Completions reports prompt/completion tokens as
-    inclusive totals with cached input and reasoning as subsets, so the single
-    counted total is ``input + output`` and subsets are never added again.
+    Components absent from the provider payload stay ``None``. Subset flags
+    are ``True`` only when the provider's semantics are established,
+    ``False`` for genuinely disjoint categories, and ``None`` when unknown.
     """
 
     provider: str
@@ -68,30 +82,51 @@ class ProviderUsage:
     cached_input_tokens: int | None = None
     cache_write_input_tokens: int | None = None
     reasoning_tokens: int | None = None
-    cached_subset_of_input: bool = True
-    reasoning_subset_of_output: bool = True
-    raw: Mapping[str, object] = field(default_factory=dict)
+    cached_subset_of_input: bool | None = None
+    reasoning_subset_of_output: bool | None = None
+    diagnosis: UsageDiagnosis = UsageDiagnosis.MISSING
+
+    def _components_combine(self) -> bool:
+        return (
+            self.input_tokens is not None
+            and self.output_tokens is not None
+            and self.cached_subset_of_input is not None
+            and self.reasoning_subset_of_output is not None
+        )
+
+    def total_provenance(self) -> str:
+        if self.diagnosis in (
+            UsageDiagnosis.MALFORMED,
+            UsageDiagnosis.CONTRADICTED,
+            UsageDiagnosis.MISSING,
+        ):
+            return "unavailable"
+        if self._components_combine():
+            return "derived_components"
+        if self.total_tokens is not None:
+            return "provider_supplied"
+        return "unavailable"
 
     def single_count_total(self) -> int | None:
-        """One counted total, or None when the provider did not report enough.
+        """One counted total, or None when the measurement is not usable.
 
-        Subset components (cache reads, reasoning) are breakdowns and are not
-        added again. A partial payload never becomes a smaller total.
+        Subset components are breakdowns and are never added again. A
+        contradictory or malformed record never becomes a total.
         """
-        if self.input_tokens is not None and self.output_tokens is not None:
-            total = self.input_tokens + self.output_tokens
+        if self.diagnosis in (
+            UsageDiagnosis.MALFORMED,
+            UsageDiagnosis.CONTRADICTED,
+            UsageDiagnosis.MISSING,
+        ):
+            return None
+        if self._components_combine():
+            total = self.input_tokens + self.output_tokens  # type: ignore[operator]
             if not self.cached_subset_of_input and self.cached_input_tokens is not None:
                 total += self.cached_input_tokens
             if not self.reasoning_subset_of_output and self.reasoning_tokens is not None:
                 total += self.reasoning_tokens
             return total
-        if (
-            self.input_tokens is None
-            and self.output_tokens is None
-            and self.total_tokens is not None
-        ):
-            return self.total_tokens
-        return None
+        return self.total_tokens
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -106,10 +141,56 @@ class ProviderUsage:
             "reasoning_tokens": self.reasoning_tokens,
             "cached_subset_of_input": self.cached_subset_of_input,
             "reasoning_subset_of_output": self.reasoning_subset_of_output,
+            "diagnosis": self.diagnosis.value,
             "single_count_total": self.single_count_total(),
+            "total_provenance": self.total_provenance(),
             "provenance": MeasurementClass.PROVIDER_REPORTED.value,
-            "raw": dict(self.raw),
         }
+
+
+def _contradicted(
+    *,
+    input_tokens: int | None,
+    output_tokens: int | None,
+    total_tokens: int | None,
+    cached_input_tokens: int | None,
+    reasoning_tokens: int | None,
+    cached_subset_of_input: bool | None,
+    reasoning_subset_of_output: bool | None,
+) -> bool:
+    if (
+        cached_subset_of_input is True
+        and cached_input_tokens is not None
+        and input_tokens is not None
+        and cached_input_tokens > input_tokens
+    ):
+        return True
+    if (
+        reasoning_subset_of_output is True
+        and reasoning_tokens is not None
+        and output_tokens is not None
+        and reasoning_tokens > output_tokens
+    ):
+        return True
+    if total_tokens is not None:
+        if input_tokens is not None and total_tokens < input_tokens:
+            return True
+        if output_tokens is not None and total_tokens < output_tokens:
+            return True
+        if (
+            input_tokens is not None
+            and output_tokens is not None
+            and cached_subset_of_input is not None
+            and reasoning_subset_of_output is not None
+        ):
+            expected = input_tokens + output_tokens
+            if not cached_subset_of_input and cached_input_tokens is not None:
+                expected += cached_input_tokens
+            if not reasoning_subset_of_output and reasoning_tokens is not None:
+                expected += reasoning_tokens
+            if total_tokens != expected:
+                return True
+    return False
 
 
 def openai_provider_usage(
@@ -118,37 +199,77 @@ def openai_provider_usage(
     provider: str,
     request_id: str,
     attempt_id: str,
+    semantics: str = "openai_chat",
 ) -> ProviderUsage | None:
     """Normalize an OpenAI-compatible ``usage`` object; absent stays absent.
 
-    Returns ``None`` when the provider reported no usage at all, so the caller
+    ``semantics`` is ``openai_chat`` only when the provider's subset
+    relationships are established (cached input is part of the prompt,
+    reasoning is part of the completion). ``unknown`` keeps those flags
+    explicit and never combines components into a derived total.
+
+    Returns ``None`` when nothing recognized was reported, so the caller
     records ``unavailable`` instead of a zero-token event.
     """
     if usage is None:
         return None
-    input_tokens = _int_or_none(usage.get("prompt_tokens"))
-    output_tokens = _int_or_none(usage.get("completion_tokens"))
-    total_tokens = _int_or_none(usage.get("total_tokens"))
+    problems = 0
+
+    def quantity(value: object) -> int | None:
+        nonlocal problems
+        parsed, malformed = _quantity(value)
+        if malformed:
+            problems += 1
+        return parsed
+
+    input_tokens = quantity(usage.get("prompt_tokens"))
+    output_tokens = quantity(usage.get("completion_tokens"))
+    total_tokens = quantity(usage.get("total_tokens"))
     prompt_details = _mapping_or_none(usage.get("prompt_tokens_details"))
     completion_details = _mapping_or_none(usage.get("completion_tokens_details"))
-    cached = _int_or_none(prompt_details.get("cached_tokens")) if prompt_details else None
-    if cached is None:
-        cached = _int_or_none(usage.get("cached_tokens"))
-    cache_write = _int_or_none(prompt_details.get("cache_write_tokens")) if prompt_details else None
-    reasoning = (
-        _int_or_none(completion_details.get("reasoning_tokens")) if completion_details else None
+    cached = quantity(prompt_details.get("cached_tokens")) if prompt_details else None
+    if cached is None and "cached_tokens" in usage:
+        cached = quantity(usage.get("cached_tokens"))
+    cache_write = quantity(prompt_details.get("cache_write_tokens")) if prompt_details else None
+    reasoning = quantity(completion_details.get("reasoning_tokens")) if completion_details else None
+    if reasoning is None and "reasoning_tokens" in usage:
+        reasoning = quantity(usage.get("reasoning_tokens"))
+
+    recognized = any(
+        value is not None
+        for value in (
+            input_tokens,
+            output_tokens,
+            total_tokens,
+            cached,
+            cache_write,
+            reasoning,
+        )
     )
-    if reasoning is None:
-        reasoning = _int_or_none(usage.get("reasoning_tokens"))
-    if (
-        input_tokens is None
-        and output_tokens is None
-        and total_tokens is None
-        and cached is None
-        and cache_write is None
-        and reasoning is None
-    ):
+    if not recognized and problems == 0:
         return None
+
+    established = semantics == "openai_chat"
+    cached_subset = True if established else None
+    reasoning_subset = True if established else None
+    if problems:
+        diagnosis = UsageDiagnosis.MALFORMED
+    elif _contradicted(
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        total_tokens=total_tokens,
+        cached_input_tokens=cached,
+        reasoning_tokens=reasoning,
+        cached_subset_of_input=cached_subset,
+        reasoning_subset_of_output=reasoning_subset,
+    ):
+        diagnosis = UsageDiagnosis.CONTRADICTED
+    elif not established:
+        diagnosis = UsageDiagnosis.UNVERIFIED
+    elif input_tokens is None or output_tokens is None:
+        diagnosis = UsageDiagnosis.PARTIAL
+    else:
+        diagnosis = UsageDiagnosis.CONSISTENT
     return ProviderUsage(
         provider=provider,
         request_id=request_id,
@@ -159,7 +280,9 @@ def openai_provider_usage(
         cached_input_tokens=cached,
         cache_write_input_tokens=cache_write,
         reasoning_tokens=reasoning,
-        raw=dict(usage),
+        cached_subset_of_input=cached_subset,
+        reasoning_subset_of_output=reasoning_subset,
+        diagnosis=diagnosis,
     )
 
 
@@ -197,7 +320,12 @@ class InterceptionMeasurement:
     provider_usage: ProviderUsage | None = None
     optimized_messages: int = 0
     bypassed_messages: int = 0
-    duration_ms: int | None = None
+    classification_ms: int | None = None
+    optimization_ms: int | None = None
+    upstream_latency_ms: int | None = None
+    streaming_ms: int | None = None
+    total_ms: int | None = None
+    stream_outcome: str | None = None
     error: str | None = None
     accounting_scope: str = "interceptor_observed_request"
 
@@ -226,7 +354,13 @@ class InterceptionMeasurement:
             "provider_usage": self.provider_usage.to_dict() if self.provider_usage else None,
             "optimized_messages": self.optimized_messages,
             "bypassed_messages": self.bypassed_messages,
-            "duration_ms": self.duration_ms,
+            "classification_ms": self.classification_ms,
+            "optimization_ms": self.optimization_ms,
+            "upstream_latency_ms": self.upstream_latency_ms,
+            "streaming_ms": self.streaming_ms,
+            "total_ms": self.total_ms,
+            "stream_outcome": self.stream_outcome,
+            "duration_ms": self.total_ms,
             "error": self.error,
             "accounting_scope": self.accounting_scope,
             "verified_task_level_consumption": False,
@@ -249,5 +383,6 @@ class InterceptionMeasurement:
                     else MeasurementClass.UNAVAILABLE.value
                 ),
                 "harness_reported": MeasurementClass.UNAVAILABLE.value,
+                "latency": "measured_monotonic_clock",
             },
         }

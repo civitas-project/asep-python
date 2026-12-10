@@ -43,13 +43,15 @@ harness configuration):
 uv run asep intercept --workspace . --upstream https://api.example.com/v1/chat/completions
 # optimization is opt-in and requires an authorized recovery workspace:
 uv run asep intercept --workspace . --upstream https://api.example.com/v1/chat/completions \
-  --optimize --record .asep/intercept.jsonl
+  --optimize --recovery-surface mcp --record .asep/intercept.jsonl
 ```
 
-Point the harness base URL at `http://127.0.0.1:8765/v1`. Observation-only is
-the default; only `/v1/chat/completions` and `/chat/completions` are served.
-Measurement records contain counts and provider-reported usage, never
-prompts, tool text or credentials.
+Point the harness base URL at `http://127.0.0.1:8765/v1`. Only loopback binds are
+supported. Observation-only is the default; only `/v1/chat/completions` and
+`/chat/completions` are served, and optimization additionally requires an
+authorized recovery surface in the same workspace (`--recovery-surface
+mcp|cli`). Measurement records contain counts and provider-reported usage,
+never prompts, tool text or credentials.
 
 Output modes: human-readable text by default, stable JSON envelope with
 `--json`. Recovery exit codes: 0 ok, 2 stale/expired/unavailable,

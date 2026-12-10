@@ -108,6 +108,7 @@ def _app(
         upstream_url="https://upstream.test/v1/chat/completions",
         workspace=workspace,
         optimize=optimize,
+        recovery_surface="mcp" if optimize else None,
         record_path=record_path,
     )
     return RequestInterceptor(config, transport=httpx2.MockTransport(handler)).app(), record_path
@@ -500,6 +501,7 @@ def test_optimization_failure_falls_back_to_original(tmp_path: Path) -> None:
         upstream_url="https://upstream.test/v1/chat/completions",
         workspace=tmp_path,
         optimize=True,
+        recovery_surface="mcp",
     )
     interceptor = RequestInterceptor(
         config,
@@ -535,6 +537,40 @@ def test_cli_intercept_wires_configuration(tmp_path: Path, monkeypatch: pytest.M
     assert seen[0].optimize is False
     assert seen[0].record_path == tmp_path / "records.jsonl"
 
+    code = cli.main(
+        [
+            "intercept",
+            "--upstream",
+            "https://upstream.test/v1/chat/completions",
+            "--workspace",
+            str(tmp_path),
+            "--optimize",
+            "--recovery-surface",
+            "mcp",
+        ]
+    )
+    assert code == 0
+    assert seen[1].optimize is True
+    assert seen[1].recovery_surface == "mcp"
+
+
+def test_cli_intercept_requires_recovery_surface_for_optimization(tmp_path: Path) -> None:
+    from asep import cli
+
+    assert (
+        cli.main(
+            [
+                "intercept",
+                "--upstream",
+                "https://upstream.test/v1/chat/completions",
+                "--workspace",
+                str(tmp_path),
+                "--optimize",
+            ]
+        )
+        == 2
+    )
+
 
 def test_cli_intercept_rejects_invalid_upstream(tmp_path: Path) -> None:
     from asep import cli
@@ -543,3 +579,314 @@ def test_cli_intercept_rejects_invalid_upstream(tmp_path: Path) -> None:
         cli.main(["intercept", "--upstream", "ftp://upstream.test", "--workspace", str(tmp_path)])
         == 2
     )
+
+
+# -- I01/I02 hardening -------------------------------------------------------
+def _optimizing_config(tmp_path: Path, **overrides: Any) -> InterceptorConfig:
+    values: dict[str, Any] = {
+        "upstream_url": "https://upstream.test/v1/chat/completions",
+        "workspace": tmp_path,
+        "optimize": True,
+        "recovery_surface": "mcp",
+        "record_path": tmp_path / "records.jsonl",
+    }
+    values.update(overrides)
+    return InterceptorConfig(**values)
+
+
+def test_optimize_requires_an_authorized_recovery_surface(tmp_path: Path) -> None:
+    with pytest.raises(ValueError):
+        _optimizing_config(tmp_path, recovery_surface=None)
+    with pytest.raises(ValueError):
+        _optimizing_config(tmp_path, recovery_surface="http")
+
+
+def test_non_loopback_bind_is_rejected(tmp_path: Path) -> None:
+    for host in ("0.0.0.0", "::", "192.168.1.10", "example.test"):
+        with pytest.raises(ValueError):
+            InterceptorConfig(upstream_url="https://upstream.test/v1/chat/completions", host=host)
+    for host in ("127.0.0.1", "::1", "localhost"):
+        assert (
+            InterceptorConfig(
+                upstream_url="https://upstream.test/v1/chat/completions", host=host
+            ).host
+            == host
+        )
+
+
+def test_recovery_boundary_probe_round_trips(tmp_path: Path) -> None:
+    from asep.interceptor import verify_recovery_boundary
+
+    service = AsepService(tmp_path)
+    boundary = verify_recovery_boundary(service, surface="mcp")
+    assert boundary.verified is True
+    assert boundary.workspace_id == service.scope.workspace_id
+    assert boundary.detail == "ok"
+
+
+def test_optimization_is_preserved_when_recovery_is_unavailable(tmp_path: Path) -> None:
+    from asep.application import RecoverResult
+
+    class NoRecoveryService(AsepService):
+        def recover(self, ref: str, **kwargs: Any) -> RecoverResult:
+            return RecoverResult(status="unavailable", ref_id=ref)
+
+    captured: list[httpx2.Request] = []
+    interceptor = RequestInterceptor(
+        _optimizing_config(tmp_path),
+        transport=httpx2.MockTransport(_capturing_handler(captured)),
+        service=NoRecoveryService(tmp_path),
+    )
+    raw = json.dumps(_request_payload(_pytest_output())).encode()
+    _run(_post(interceptor.app(), raw))
+    assert captured[0].content == raw
+
+
+def test_optimization_requires_post_transform_recovery_match(tmp_path: Path) -> None:
+    from asep.application import RecoverResult
+
+    class FlakyRecoveryService(AsepService):
+        def __init__(self, root: Path) -> None:
+            super().__init__(root)
+            self.calls = 0
+
+        def recover(self, ref: str, **kwargs: Any) -> RecoverResult:
+            self.calls += 1
+            if self.calls == 1:  # boundary probe
+                return super().recover(ref, **kwargs)
+            return RecoverResult(status="unavailable", ref_id=ref)
+
+    captured: list[httpx2.Request] = []
+    interceptor = RequestInterceptor(
+        _optimizing_config(tmp_path),
+        transport=httpx2.MockTransport(_capturing_handler(captured)),
+        service=FlakyRecoveryService(tmp_path),
+    )
+    raw = json.dumps(_request_payload(_pytest_output())).encode()
+    _run(_post(interceptor.app(), raw))
+    assert captured[0].content == raw
+
+
+# -- I04/I06/I07 hardening ---------------------------------------------------
+def test_completed_stream_is_classified_complete(tmp_path: Path) -> None:
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        async def body() -> AsyncIterator[bytes]:
+            yield b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+            yield b"data: [DONE]\n\n"
+
+        return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=body())
+
+    app, _ = _app(tmp_path, handler)
+    payload = json.dumps({"model": "m", "stream": True, "messages": []}).encode()
+    _run(_post(app, payload, stream=True))
+    assert _records(tmp_path / "records.jsonl")[0]["stream_outcome"] == "complete"
+
+
+def test_incomplete_stream_is_never_classified_complete(tmp_path: Path) -> None:
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        async def body() -> AsyncIterator[bytes]:
+            yield b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
+
+        return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=body())
+
+    app, _ = _app(tmp_path, handler)
+    payload = json.dumps({"model": "m", "stream": True, "messages": []}).encode()
+    status, _, body = _run(_post(app, payload, stream=True))
+    assert status == 200
+    assert body == b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
+    record = _records(tmp_path / "records.jsonl")[0]
+    assert record["stream_outcome"] == "incomplete"
+    assert record["response_bytes"] == len(body)
+
+
+def test_stream_disconnect_closes_upstream_and_is_not_complete(tmp_path: Path) -> None:
+    closed = asyncio.Event()
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        async def body() -> AsyncIterator[bytes]:
+            try:
+                yield b'data: {"choices":[{"delta":{"content":"first"}}]}\n\n'
+                yield b'data: {"choices":[{"delta":{"content":"second"}}]}\n\n'
+            finally:
+                closed.set()
+
+        return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=body())
+
+    app, _ = _app(tmp_path, handler)
+    payload = json.dumps({"model": "m", "stream": True, "messages": []}).encode()
+    sends = 0
+
+    async def receive() -> FakeMessage:
+        nonlocal body_sent
+        if not body_sent:
+            body_sent = True
+            return {"type": "http.request", "body": payload, "more_body": False}
+        return {"type": "http.disconnect"}
+
+    async def send(message: FakeMessage) -> None:
+        nonlocal sends
+        if message["type"] == "http.response.body" and message.get("more_body"):
+            sends += 1
+            if sends >= 2:
+                raise OSError("client gone")
+
+    body_sent = False
+
+    async def call() -> None:
+        scope: FakeMessage = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.4"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/v1/chat/completions",
+            "raw_path": b"/v1/chat/completions",
+            "query_string": b"",
+            "root_path": "",
+            "headers": [(b"host", b"interceptor.test"), (b"content-type", b"application/json")],
+            "client": ("127.0.0.1", 1234),
+            "server": ("127.0.0.1", 8765),
+        }
+        await app(scope, receive, send)
+
+    from starlette.requests import ClientDisconnect
+
+    with pytest.raises(ClientDisconnect):
+        _run(call())
+    assert closed.is_set()
+    record = _records(tmp_path / "records.jsonl")[0]
+    assert record["stream_outcome"] == "client_disconnected"
+
+
+def test_latency_separates_optimization_from_total(tmp_path: Path) -> None:
+    import time as time_module
+
+    class SlowService(AsepService):
+        def filter_tool_output(self, payload: dict[str, Any]) -> dict[str, Any]:
+            time_module.sleep(0.05)
+            return super().filter_tool_output(payload)
+
+    captured: list[httpx2.Request] = []
+    interceptor = RequestInterceptor(
+        _optimizing_config(tmp_path),
+        transport=httpx2.MockTransport(_capturing_handler(captured)),
+        service=SlowService(tmp_path),
+    )
+    _run(_post(interceptor.app(), json.dumps(_request_payload(_pytest_output())).encode()))
+    record = _records(tmp_path / "records.jsonl")[0]
+    assert record["classification_ms"] is not None
+    assert record["optimization_ms"] >= 40
+    assert record["total_ms"] >= record["optimization_ms"]
+    assert record["upstream_latency_ms"] is not None
+    assert record["streaming_ms"] is None
+
+
+def test_streaming_duration_is_measured(tmp_path: Path) -> None:
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        async def body() -> AsyncIterator[bytes]:
+            yield b'data: {"choices":[]}\n\n'
+            await asyncio.sleep(0.03)
+            yield b"data: [DONE]\n\n"
+
+        return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=body())
+
+    app, _ = _app(tmp_path, handler)
+    payload = json.dumps({"model": "m", "stream": True, "messages": []}).encode()
+    _run(_post(app, payload, stream=True))
+    record = _records(tmp_path / "records.jsonl")[0]
+    assert record["streaming_ms"] >= 20
+    assert record["total_ms"] >= record["streaming_ms"]
+
+
+def test_duplicate_response_headers_survive_through_httpx(tmp_path: Path) -> None:
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            200,
+            headers=[
+                ("content-type", "application/json"),
+                ("x-multi", "a"),
+                ("x-multi", "b"),
+            ],
+            content=b'{"ok": true}',
+        )
+
+    app, _ = _app(tmp_path, handler)
+
+    async def call() -> httpx2.Response:
+        transport = httpx2.ASGITransport(app=app)
+        async with httpx2.AsyncClient(
+            transport=transport, base_url="http://interceptor.test"
+        ) as client:
+            return await client.post("/v1/chat/completions", content=b"{}")
+
+    response = _run(call())
+    assert response.headers.get_list("x-multi") == ["a", "b"]
+    assert int(response.headers["content-length"]) == len(response.content)
+
+
+def test_oversized_upstream_response_is_rejected(tmp_path: Path) -> None:
+    captured: list[httpx2.Request] = []
+    config = InterceptorConfig(
+        upstream_url="https://upstream.test/v1/chat/completions",
+        max_response_bytes=16,
+        record_path=tmp_path / "records.jsonl",
+    )
+    app = RequestInterceptor(
+        config, transport=httpx2.MockTransport(_capturing_handler(captured))
+    ).app()
+    status, _, body = _run(_post(app, b"{}"))
+    assert status == 502
+    assert json.loads(body)["error"]["code"] == "upstream_response_too_large"
+    record = _records(tmp_path / "records.jsonl")[0]
+    assert record["error"] == "response_too_large"
+
+
+def test_streaming_client_uses_configured_idle_timeout(tmp_path: Path) -> None:
+    config = InterceptorConfig(
+        upstream_url="https://upstream.test/v1/chat/completions",
+        stream_idle_timeout_seconds=12.5,
+    )
+    interceptor = RequestInterceptor(config)
+    client = interceptor._client(streaming=True)
+    assert client.timeout.read == 12.5
+    _run(client.aclose())
+
+
+# -- measurement privacy / header multiplicity -------------------------------
+def test_request_ids_are_safe_correlation_identifiers(tmp_path: Path) -> None:
+    captured: list[httpx2.Request] = []
+    app, _ = _app(tmp_path, _capturing_handler(captured))
+    _run(_post(app, b"{}", headers={"x-request-id": "req-1"}))
+    _run(_post(app, b"{}", headers={"x-request-id": "sk-live SECRET/value"}))
+    records = _records(tmp_path / "records.jsonl")
+    assert records[0]["request_id"] == "req-1"
+    assert records[1]["request_id"].startswith("asep-")
+    assert "SECRET" not in (tmp_path / "records.jsonl").read_text()
+
+
+def test_duplicate_request_headers_are_forwarded(tmp_path: Path) -> None:
+    captured: list[httpx2.Request] = []
+    app, _ = _app(tmp_path, _capturing_handler(captured))
+
+    async def call() -> None:
+        transport = httpx2.ASGITransport(app=app)
+        async with httpx2.AsyncClient(
+            transport=transport, base_url="http://interceptor.test"
+        ) as client:
+            await client.post(
+                "/v1/chat/completions",
+                content=b"{}",
+                headers=[("content-type", "application/json"), ("x-tag", "a"), ("x-tag", "b")],
+            )
+
+    _run(call())
+    assert captured[0].headers.get_list("x-tag") == ["a", "b"]
+
+
+def test_sensitive_tool_output_is_never_transformed(tmp_path: Path) -> None:
+    captured: list[httpx2.Request] = []
+    app, _ = _app(tmp_path, _capturing_handler(captured), optimize=True)
+    sensitive = _pytest_output() + "\nAWS_KEY=AKIAABCDEFGHIJKLMNOP\n"
+    raw = json.dumps(_request_payload(sensitive)).encode()
+    _run(_post(app, raw))
+    assert captured[0].content == raw
