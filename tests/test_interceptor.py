@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from pathlib import Path
 from typing import Any
@@ -239,6 +240,22 @@ def test_disabled_interceptor_forwards_exact_bytes_and_preserves_headers(
     assert "You are a test agent." not in (tmp_path / "records.jsonl").read_text()
 
 
+def test_provider_usage_semantics_stay_unknown_without_version_evidence(
+    tmp_path: Path,
+) -> None:
+    captured: list[httpx2.Request] = []
+    app, _ = _app(tmp_path, _capturing_handler(captured))
+    _run(_post(app, b"{}"))
+    usage = _records(tmp_path / "records.jsonl")[0]["provider_usage"]
+    assert usage["diagnosis"] == "unverified_semantics"
+    assert usage["cached_subset_of_input"] is None
+    assert usage["reasoning_subset_of_output"] is None
+    # The provider's explicit total is preserved, never replaced by a
+    # derived one from unverified components.
+    assert usage["total_provenance"] == "provider_supplied"
+    assert usage["single_count_total"] == 110
+
+
 def test_upstream_error_is_propagated_without_retry(tmp_path: Path) -> None:
     calls = 0
 
@@ -354,11 +371,12 @@ def test_midstream_upstream_error_is_recorded_and_truncates_honestly(tmp_path: P
 
     app, _ = _app(tmp_path, handler)
     payload = json.dumps({"model": "m", "stream": True, "messages": []}).encode()
-    status, _, body = _run(_post(app, payload, stream=True))
-    assert status == 200
-    assert body == b'data: {"id":"1"}\n\n'
+    with pytest.raises(httpx2.ReadError):
+        _run(_post(app, payload, stream=True))
     record = _records(tmp_path / "records.jsonl")[0]
     assert record["error"] == "ReadError"
+    assert record["stream_outcome"] == "upstream_error"
+    assert record["response_bytes"] == len(b'data: {"id":"1"}\n\n')
 
 
 # -- cancellation ------------------------------------------------------------
@@ -618,10 +636,47 @@ def test_recovery_boundary_probe_round_trips(tmp_path: Path) -> None:
     from asep.interceptor import verify_recovery_boundary
 
     service = AsepService(tmp_path)
-    boundary = verify_recovery_boundary(service, surface="mcp")
+    boundary = _run(verify_recovery_boundary(service, surface="mcp"))
     assert boundary.verified is True
     assert boundary.workspace_id == service.scope.workspace_id
     assert boundary.detail == "ok"
+
+
+def test_recovery_boundary_probe_exercises_the_cli_surface(tmp_path: Path) -> None:
+    from asep.interceptor import verify_recovery_boundary
+
+    service = AsepService(tmp_path)
+    boundary = _run(verify_recovery_boundary(service, surface="cli"))
+    assert boundary.verified is True
+    assert boundary.workspace_id == service.scope.workspace_id
+    assert boundary.detail == "ok"
+
+
+def test_recovery_boundary_unknown_surface_preserves_original(tmp_path: Path) -> None:
+    from asep.interceptor import verify_recovery_boundary
+
+    boundary = _run(verify_recovery_boundary(AsepService(tmp_path), surface="http"))
+    assert boundary.verified is False
+    assert boundary.detail == "unsupported_surface"
+
+
+def test_mcp_recovery_is_workspace_bound(tmp_path: Path) -> None:
+    from asep.interceptor import _mcp_recover
+
+    workspace = tmp_path / "workspace"
+    decoy = tmp_path / "decoy"
+    workspace.mkdir()
+    decoy.mkdir()
+    service = AsepService(workspace)
+    digest = service.store.put_blob(
+        b"workspace-bound-probe",
+        ref_id="probe",
+        relpath="<probe>",
+        expires_at=time.time() + 60.0,
+    )
+    ref = f"blob:{digest}"
+    assert _run(_mcp_recover(workspace, ref))["status"] == "ok"  # type: ignore[index]
+    assert _run(_mcp_recover(decoy, ref))["status"] != "ok"  # type: ignore[index]
 
 
 def test_optimization_is_preserved_when_recovery_is_unavailable(tmp_path: Path) -> None:
@@ -645,22 +700,15 @@ def test_optimization_is_preserved_when_recovery_is_unavailable(tmp_path: Path) 
 def test_optimization_requires_post_transform_recovery_match(tmp_path: Path) -> None:
     from asep.application import RecoverResult
 
-    class FlakyRecoveryService(AsepService):
-        def __init__(self, root: Path) -> None:
-            super().__init__(root)
-            self.calls = 0
-
+    class MismatchedRecoveryService(AsepService):
         def recover(self, ref: str, **kwargs: Any) -> RecoverResult:
-            self.calls += 1
-            if self.calls == 1:  # boundary probe
-                return super().recover(ref, **kwargs)
-            return RecoverResult(status="unavailable", ref_id=ref)
+            return RecoverResult(status="ok", ref_id=ref, data=b"different bytes")
 
     captured: list[httpx2.Request] = []
     interceptor = RequestInterceptor(
         _optimizing_config(tmp_path),
         transport=httpx2.MockTransport(_capturing_handler(captured)),
-        service=FlakyRecoveryService(tmp_path),
+        service=MismatchedRecoveryService(tmp_path),
     )
     raw = json.dumps(_request_payload(_pytest_output())).encode()
     _run(_post(interceptor.app(), raw))
@@ -689,14 +737,17 @@ def test_incomplete_stream_is_never_classified_complete(tmp_path: Path) -> None:
 
         return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=body())
 
+    from asep.interceptor import IncompleteStream
+
     app, _ = _app(tmp_path, handler)
     payload = json.dumps({"model": "m", "stream": True, "messages": []}).encode()
-    status, _, body = _run(_post(app, payload, stream=True))
-    assert status == 200
-    assert body == b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
+    with pytest.raises(IncompleteStream):
+        _run(_post(app, payload, stream=True))
     record = _records(tmp_path / "records.jsonl")[0]
     assert record["stream_outcome"] == "incomplete"
-    assert record["response_bytes"] == len(body)
+    assert record["error"] == "incomplete_stream"
+    partial = b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
+    assert record["response_bytes"] == len(partial)
 
 
 def test_stream_disconnect_closes_upstream_and_is_not_complete(tmp_path: Path) -> None:

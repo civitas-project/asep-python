@@ -22,12 +22,16 @@ usage when the upstream actually reports it. Missing usage stays unavailable.
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import copy
 import ipaddress
 import json
 import logging
+import os
 import re
+import subprocess
+import sys
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
@@ -92,6 +96,10 @@ class ClientDisconnected(Exception):
 
 class ResponseTooLarge(Exception):
     """The upstream response exceeded the configured observation bound."""
+
+
+class IncompleteStream(Exception):
+    """The upstream stream ended without protocol-appropriate completion evidence."""
 
 
 def _is_loopback(host: str) -> bool:
@@ -307,28 +315,141 @@ class RecoveryBoundary:
     detail: str
 
 
-def verify_recovery_boundary(service: AsepService, *, surface: str) -> RecoveryBoundary:
-    """Prove exact recovery through the same authorized workspace boundary.
+def _recovery_payload_matches(payload: Mapping[str, object] | None, original: bytes) -> bool:
+    if payload is None or payload.get("status") != "ok":
+        return False
+    encoded = payload.get("content_b64")
+    if not isinstance(encoded, str):
+        return False
+    try:
+        recovered = base64.b64decode(encoded, validate=True)
+    except (ValueError, TypeError):
+        return False
+    return recovered == original
 
-    A synthetic probe (no user data) is retained, recovered and compared
-    byte-exactly. This verifies the ASEP side of the declared agent recovery
-    surface; the harness's own access to that surface remains an explicit
-    operator declaration, not something the interceptor can observe.
+
+async def _cli_json(workspace: Path, *arguments: str) -> dict[str, object] | None:
+    """Invoke the actual CLI interface as a separate process."""
+
+    def invoke() -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "asep",
+                *arguments,
+                "--workspace",
+                str(workspace),
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+
+    completed = await asyncio.to_thread(invoke)
+    try:
+        payload = json.loads(completed.stdout)
+    except json.JSONDecodeError:
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _mcp_payload(result: object) -> dict[str, object] | None:
+    structured = getattr(result, "structured_content", None)
+    if isinstance(structured, Mapping):
+        return dict(structured)
+    content = getattr(result, "content", None)
+    if isinstance(content, list) and content:
+        text = getattr(content[0], "text", None)
+        if isinstance(text, str):
+            try:
+                parsed = json.loads(text)
+            except json.JSONDecodeError:
+                return None
+            return parsed if isinstance(parsed, dict) else None
+    return None
+
+
+async def _mcp_recover(workspace: Path, ref: str) -> dict[str, object] | None:
+    """Invoke the actual MCP stdio interface as a separate process."""
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    parameters = StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "asep", "mcp", "--workspace", str(workspace)],
+        cwd=str(workspace),
+    )
+    with open(os.devnull, "w", encoding="utf-8") as errlog:
+        async with (
+            stdio_client(parameters, errlog=errlog) as (read_stream, write_stream),
+            ClientSession(read_stream, write_stream) as session,
+        ):
+            await session.initialize()
+            result = await session.call_tool("recover", {"ref": ref})
+    return _mcp_payload(result)
+
+
+async def verify_recovery_boundary(service: AsepService, *, surface: str) -> RecoveryBoundary:
+    """Prove exact recovery through the declared surface's real interface.
+
+    A synthetic probe (no user data) is retained in this workspace and then
+    recovered through the actual CLI subprocess or MCP stdio server that the
+    receiving harness would use, and compared byte-exactly. For the CLI the
+    workspace identity reported by that interface is checked as well. The
+    harness's own access to the surface remains an explicit operator
+    declaration, not something the interceptor can observe.
     """
     probe = f"asep-recovery-probe:{uuid.uuid4().hex}".encode()
-    digest = service.store.put_blob(
-        probe,
-        ref_id="interceptor-probe",
-        relpath="<interceptor-probe>",
-        expires_at=time.time() + 60.0,
-    )
-    result = service.recover(f"blob:{digest}")
-    verified = result.status == "ok" and result.data == probe
+    try:
+        digest = await asyncio.to_thread(
+            service.store.put_blob,
+            probe,
+            ref_id="interceptor-probe",
+            relpath="<interceptor-probe>",
+            expires_at=time.time() + 60.0,
+        )
+    except Exception as exc:  # noqa: BLE001 - unknown capability preserves original
+        return RecoveryBoundary(
+            surface=surface,
+            workspace_id=service.scope.workspace_id,
+            verified=False,
+            detail=f"probe_retention_failed:{type(exc).__name__}",
+        )
+    ref = f"blob:{digest}"
+    verified = False
+    detail = "unsupported_surface"
+    try:
+        if surface == "cli":
+            payload = await _cli_json(service.root, "recover", "--ref", ref)
+            status = await _cli_json(service.root, "status")
+            identity_ok = (
+                status is not None and status.get("workspace_id") == service.scope.workspace_id
+            )
+            verified = identity_ok and _recovery_payload_matches(payload, probe)
+            if verified:
+                detail = "ok"
+            elif not identity_ok:
+                detail = "workspace_identity_mismatch"
+            else:
+                detail = str(payload.get("status") if payload else "invalid_cli_output")
+        elif surface == "mcp":
+            payload = await _mcp_recover(service.root, ref)
+            verified = _recovery_payload_matches(payload, probe)
+            detail = (
+                "ok"
+                if verified
+                else str(payload.get("status") if payload else "invalid_mcp_output")
+            )
+    except Exception as exc:  # noqa: BLE001 - unknown capability preserves original
+        verified, detail = False, f"probe_failed:{type(exc).__name__}"
     return RecoveryBoundary(
         surface=surface,
         workspace_id=service.scope.workspace_id,
         verified=verified,
-        detail=result.status,
+        detail=detail,
     )
 
 
@@ -548,8 +669,25 @@ class RequestInterceptor:
         if upstream.status_code >= 400:
             # Error envelopes are ordinary JSON even for streaming requests:
             # relay status, headers and body exactly instead of a fake stream.
+            # The same observation bound applies to this buffered path.
             try:
-                content = await upstream.aread()
+                content = await _read_response_bounded(upstream, self.config.max_response_bytes)
+            except ResponseTooLarge:
+                await _close_quietly(upstream)
+                await _close_quietly(client)
+                self._record(
+                    measure(
+                        stream=True,
+                        error="response_too_large",
+                        stream_outcome="upstream_error",
+                    )
+                )
+                return _error_response(
+                    502,
+                    "authorized upstream response exceeds the observation bound",
+                    error_type="upstream_error",
+                    code="upstream_response_too_large",
+                )
             except httpx2.HTTPError as exc:
                 await _close_quietly(upstream)
                 await _close_quietly(client)
@@ -588,6 +726,10 @@ class RequestInterceptor:
                 return
             state["finalized"] = True
             observer.finish()
+            if outcome == "complete" and not observer.complete:
+                # A response that was never iterated (or ended early) cannot
+                # be reported as a successful completion.
+                outcome = "incomplete"
             await _close_quietly(upstream)
             await _close_quietly(client)
             provider_usage = self._provider_usage(observer.usage, request_id, upstream)
@@ -605,6 +747,7 @@ class RequestInterceptor:
         async def relay() -> AsyncIterator[bytes]:
             stream_started = time.monotonic()
             cancelled = False
+            disconnected = False
             error: str | None = None
             try:
                 async for chunk in upstream.aiter_bytes():
@@ -614,12 +757,18 @@ class RequestInterceptor:
             except asyncio.CancelledError:
                 cancelled = True
                 raise
+            except GeneratorExit:
+                disconnected = True
+                raise
             except httpx2.HTTPError as exc:
                 error = type(exc).__name__
+                raise
             finally:
                 timing.streaming_ms = _elapsed_ms(stream_started)
                 if cancelled:
                     outcome = "client_cancelled"
+                elif disconnected:
+                    outcome = "client_disconnected"
                 elif error is not None:
                     outcome = "upstream_error"
                 elif observer.complete:
@@ -627,6 +776,10 @@ class RequestInterceptor:
                 else:
                     outcome = "incomplete"
                 await finalize(outcome, error)
+            if not observer.complete:
+                # A clean upstream EOF without a terminal signal is still an
+                # interruption: abort downstream instead of completing it.
+                raise IncompleteStream
 
         response = _RelayStreamingResponse(
             relay(),
@@ -678,8 +831,7 @@ class RequestInterceptor:
         async with self._optimize_lock:
             if self._recovery_boundary is None:
                 try:
-                    boundary = await asyncio.to_thread(
-                        verify_recovery_boundary,
+                    boundary = await verify_recovery_boundary(
                         self._service_instance(),
                         surface=surface,
                     )
@@ -788,8 +940,15 @@ class RequestInterceptor:
     ) -> ProviderUsage | None:
         provider = urlsplit(self.config.upstream_url).netloc or "upstream"
         provider_request_id = _safe_id(upstream.headers.get("x-request-id")) or request_id
+        # OpenAI-compatible transport does not establish identical token
+        # semantics across providers: keep them UNKNOWN unless version-specific
+        # evidence for this upstream says otherwise.
         return openai_provider_usage(
-            usage, provider=provider, request_id=provider_request_id, attempt_id="1"
+            usage,
+            provider=provider,
+            request_id=provider_request_id,
+            attempt_id="1",
+            semantics="unknown",
         )
 
     def _measurement(

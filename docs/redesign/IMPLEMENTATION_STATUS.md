@@ -504,3 +504,65 @@ F-I01–F-I07 evidence now includes the hardening tests above:
   task-level consumption; live harness integration is UNKNOWN.
 - AC-14 remains **EXPERIMENTAL**. No live model request, no global harness
   configuration change, no commit or push.
+
+## Interceptor integration acceptance (H01–H04, 2026-12-10)
+
+Baseline `32261c9`. Core stabilization was not reopened. Evidence is from a
+synthetic local upstream and the installed harness; no live provider request
+was made.
+
+| Item | Status | Evidence |
+|---|---|---|
+| H01 actual recovery surface | PASS | Boundary probe now invokes the declared surface's real interface: `asep recover`/`asep status` as a CLI subprocess (exact bytes plus workspace identity) or the MCP stdio server through the official client. Unknown/failed surfaces preserve the original. `tests/test_interceptor.py` covers both surfaces, an unsupported surface, and MCP workspace binding |
+| H02 streaming failure semantics | PASS | Upstream interruption and clean-but-unterminated EOF abort the downstream response instead of completing it; client cancellation/disconnect is classified separately; partial bytes and outcomes are recorded. Verified with a real TCP client in `tests/test_interceptor_http.py` and against the installed server (client observed `RemoteProtocolError`, 53 partial bytes, record `upstream_error`) |
+| H03 consistent resource bounds | PASS | Streaming-request error envelopes now use the same bounded reader as every other buffered path. Real-TCP tests verify the bound and that the upstream connection is closed during body processing. Loopback-only, single upstream, no redirect/retry/ambient proxy are unchanged |
+| H04 accounting bound to capabilities | PASS | Upstream usage semantics default to UNKNOWN; inclusive/exclusive normalization is applied only with version-specific evidence. Explicit provider totals stay `provider_supplied` (never replaced by a derived total), missing stays unavailable, and contradictions never become a total. `tests/test_core_interception.py`, `tests/test_interceptor.py` |
+
+### Actual harness integration
+
+Installed harness: **OpenCode 2.5.1** (`opencode v2.5.1`; the mission text
+names v2.4.5, but that is not the installed binary). Project-scoped
+`opencode.json` only, deterministic synthetic upstream, no global
+configuration change.
+
+Observed over four intercepted requests:
+
+1. The harness's real Chat Completions request reached the interceptor.
+2. Observation-only mode forwarded it unchanged and the harness rendered the
+   synthetic completion.
+3. With `--optimize --recovery-surface mcp`, the eligible `shell` tool result
+   was reduced (`optimized_messages=1`, `asep-filtered:` marker, 44,384 -> 40,832 bytes).
+4. The harness invoked the declared MCP tool
+   `asep_recover {"ref":"blob:00c159f7..."}`; the returned result was
+   `status=ok` for the same ref and contained the exact original pytest output.
+5. Protected system and user messages were byte-identical across all three
+   main requests (SHA-256 prefixes `93a4032d3846c258` / `791d44843a476365`),
+   as was the assistant tool-call message.
+6. The already-reduced tool message is never transformed twice (shared
+   idempotence marker; `tests/test_interceptor.py`).
+7. Usage records keep provenance: provider endpoint, upstream request id,
+   `diagnosis=unverified_semantics`, `cached_subset_of_input=null`,
+   `reasoning_subset_of_output=null`, `total_provenance=provider_supplied`.
+
+This establishes harness interoperability with a synthetic upstream, not
+live provider compatibility or empirical token savings.
+
+### Verification
+
+- Local gates: locked sync 0; ruff check/format 0 (80 files); mypy strict 0
+  (19 source files); **532 collected, all passed**, branch coverage 83%;
+  `pip-audit` 0; `uv build` 0.
+- Installed distribution (isolated venv from the built wheel):
+  `asep 1.0.0`; `asep intercept --help` 0; the same OpenCode integration above
+  ran against the installed `asep` binary and the ASEP MCP server from that
+  installation.
+- Installed-server real-client stream smoke: interruption is observable
+  downstream; oversized streaming error envelope returns bounded
+  `502 upstream_response_too_large`; client disconnect closes the upstream
+  connection.
+- Remote: GitHub Actions `verify` for the baseline `32261c9` is green. The
+  changes in this section are not committed or pushed, so no remote CI covers
+  them yet.
+
+Verdict: **READY_FOR_AUTHORIZED_PROVIDER_VALIDATION**. AC-14 remains
+**EXPERIMENTAL**.

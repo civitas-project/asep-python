@@ -80,23 +80,25 @@ configured upstream.
 | Capability | State | Evidence |
 |---|---|---|
 | Non-streaming relay (status, end-to-end headers with multiplicity, body) | fixture-verified | `tests/test_interceptor.py`; installed-wheel loopback smoke |
-| Streaming SSE relay (bytes unchanged) | fixture-verified | `tests/test_interceptor.py` |
-| Stream outcome classification (complete / incomplete / upstream error / cancelled / disconnected) | fixture-verified; an interrupted stream is never complete | `tests/test_interceptor.py` |
+| Streaming SSE relay (bytes unchanged) | fixture-verified and real-TCP verified | `tests/test_interceptor.py`, `tests/test_interceptor_http.py` |
+| Stream outcome classification (complete / incomplete / upstream error / cancelled / disconnected) | verified with a real local HTTP client: an interrupted or clean-but-unterminated stream is never presented downstream as completion | `tests/test_interceptor_http.py` |
 | Provider usage observation (JSON and SSE) | fixture-verified; only named numeric components, missing stays unavailable | `tests/test_interceptor.py` |
 | Provider usage integrity (negative/malformed rejected, contradictions detected) | fixture-verified | `tests/test_core_interception.py` |
+| Provider usage semantics | **UNKNOWN by default**; inclusive/exclusive component normalization only with version-specific evidence. An explicit provider total is preserved as `provider_supplied`, never replaced by a derived total | `tests/test_core_interception.py`, `tests/test_interceptor.py` |
 | Upstream error/429 relay, no implicit retry | fixture-verified | `tests/test_interceptor.py` |
-| Client-disconnect cancellation and upstream cleanup | fixture-verified | `tests/test_interceptor.py` |
+| Client-disconnect cancellation and upstream cleanup | fixture-verified; real-TCP test observes the upstream connection close | `tests/test_interceptor.py`, `tests/test_interceptor_http.py` |
 | Credential non-retention | fixture-verified (measurement records contain no header values) | `tests/test_interceptor.py` |
-| Agent-accessible recovery before transformation | fixture-verified: explicit `--recovery-surface`, workspace probe, post-transform exact-recovery check; unknown capability preserves the original | `tests/test_interceptor.py` |
+| Agent-accessible recovery before transformation | verified through the actual interfaces: CLI subprocess with workspace-identity check, MCP stdio server, post-transform exact-recovery check; unknown capability preserves the original | `tests/test_interceptor.py` |
 | Tool-output optimization + exact recovery | fixture-verified; opt-in `--optimize` with an authorized workspace | `tests/test_interceptor.py` |
 | Double-transformation prevention | fixture-verified (shared idempotence marker) | `tests/test_interceptor.py` |
 | Interception latency buckets (classification, optimization, upstream, streaming, total) | fixture-verified with deterministic local delays | `tests/test_interceptor.py` |
-| Bounded request/response observation | fixture-verified (request cap, buffered response cap, SSE line cap) | `tests/test_interceptor.py` |
-| Harness endpoint compatibility | documented requirement, not auto-configured | `ARCHITECTURE.md` §7.4 |
+| Bounded request/response observation | fixture-verified and real-TCP verified (request cap, every buffered response path including streaming error envelopes, SSE line cap) | `tests/test_interceptor.py`, `tests/test_interceptor_http.py` |
+| Harness endpoint compatibility | **verified with installed OpenCode 2.5.1** against a deterministic synthetic upstream using project-scoped config; no live provider request | Harness integration, `IMPLEMENTATION_STATUS.md` |
 
-Live harness use is `UNKNOWN`: no harness configuration was changed and no
-live model request was made. Provider-reported usage observed at this
-boundary is not verified complete task-level consumption.
+Harness interoperability is established with the installed OpenCode binary and
+a synthetic upstream. Live provider use remains `UNKNOWN`: no live model
+request was made. Provider-reported usage observed at this boundary is not
+verified complete task-level consumption.
 
 Supported configuration: loopback bind, one fixed upstream URL, one
 OpenAI-compatible Chat Completions path set, optional workspace-bound

@@ -199,14 +199,16 @@ def openai_provider_usage(
     provider: str,
     request_id: str,
     attempt_id: str,
-    semantics: str = "openai_chat",
+    semantics: str = "unknown",
 ) -> ProviderUsage | None:
     """Normalize an OpenAI-compatible ``usage`` object; absent stays absent.
 
-    ``semantics`` is ``openai_chat`` only when the provider's subset
-    relationships are established (cached input is part of the prompt,
-    reasoning is part of the completion). ``unknown`` keeps those flags
-    explicit and never combines components into a derived total.
+    ``semantics`` defaults to ``unknown``: an OpenAI-compatible transport
+    does not establish that cached input is part of the prompt or that
+    reasoning is part of the completion. ``openai_chat`` is passed only when
+    version-specific evidence establishes those subset relationships.
+    Unknown semantics keep the flags explicit and never combine components
+    into a derived total; an explicitly reported total is preserved.
 
     Returns ``None`` when nothing recognized was reported, so the caller
     records ``unavailable`` instead of a zero-token event.

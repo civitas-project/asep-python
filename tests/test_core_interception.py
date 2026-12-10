@@ -169,6 +169,7 @@ def test_provider_usage_subset_semantics_never_double_counts() -> None:
         provider="upstream",
         request_id="req",
         attempt_id="1",
+        semantics="openai_chat",
     )
     assert usage is not None
     assert usage.input_tokens == 100
@@ -176,6 +177,7 @@ def test_provider_usage_subset_semantics_never_double_counts() -> None:
     assert usage.cached_input_tokens == 60
     assert usage.reasoning_tokens == 5
     assert usage.single_count_total() == 120
+    assert usage.total_provenance() == "derived_components"
     payload = usage.to_dict()
     assert payload["provenance"] == MeasurementClass.PROVIDER_REPORTED.value
     assert payload["single_count_total"] == 120
@@ -230,6 +232,7 @@ def test_provider_usage_detects_total_contradiction() -> None:
         provider="p",
         request_id="r",
         attempt_id="1",
+        semantics="openai_chat",
     )
     assert usage is not None
     assert usage.diagnosis == "contradicted"
@@ -246,6 +249,7 @@ def test_provider_usage_detects_subset_contradictions() -> None:
         provider="p",
         request_id="r",
         attempt_id="1",
+        semantics="openai_chat",
     )
     assert cache is not None and cache.diagnosis == "contradicted"
     reasoning = openai_provider_usage(
@@ -257,6 +261,7 @@ def test_provider_usage_detects_subset_contradictions() -> None:
         provider="p",
         request_id="r",
         attempt_id="1",
+        semantics="openai_chat",
     )
     assert reasoning is not None and reasoning.diagnosis == "contradicted"
 
@@ -305,7 +310,31 @@ def test_contradiction_is_not_silently_normalized() -> None:
         provider="p",
         request_id="r",
         attempt_id="1",
+        semantics="openai_chat",
     )
     assert usage is not None
     assert usage.diagnosis == "consistent"
     assert usage.single_count_total() == 15
+
+
+def test_unverified_semantics_preserve_reported_total_without_deriving() -> None:
+    usage = openai_provider_usage(
+        {
+            "prompt_tokens": 10,
+            "completion_tokens": 5,
+            "total_tokens": 15,
+            "prompt_tokens_details": {"cached_tokens": 4},
+            "completion_tokens_details": {"reasoning_tokens": 2},
+        },
+        provider="p",
+        request_id="r",
+        attempt_id="1",
+    )
+    assert usage is not None
+    assert usage.diagnosis == "unverified_semantics"
+    assert usage.cached_subset_of_input is None
+    assert usage.reasoning_subset_of_output is None
+    # The provider's explicit total is preserved; nothing is derived from
+    # components whose subset relationships are unverified.
+    assert usage.single_count_total() == 15
+    assert usage.total_provenance() == "provider_supplied"
