@@ -566,3 +566,46 @@ live provider compatibility or empirical token savings.
 
 Verdict: **READY_FOR_AUTHORIZED_PROVIDER_VALIDATION**. AC-14 remains
 **EXPERIMENTAL**.
+
+## Provider validation and interceptor evaluation (2026-12-10)
+
+Baseline `c9129f0`. Production core and interceptor were frozen; this work adds
+an interceptor-specific evaluation mode and evidence. No external model request
+was made. Historical `benchmarks/pilot.toml` and its results are unchanged.
+
+| Item | Status | Evidence |
+|---|---|---|
+| Provider capability | PROVISIONALLY COMPATIBLE, AUTH UNVERIFIED | `opencode/subq-savant-1.4-free` is listed by OpenCode 2.5.1. The native runtime uses `/v1/responses`; an explicit model-level package override to `@opencode/ai/providers/openai-compatible` makes the harness use `/v1/chat/completions`, which the interceptor serves. Catalog auth is `OPENCODE_API_KEY` plus OpenCode Console sign-in; no OpenCode credential is stored on this host |
+| Minimal provider smoke | NOT RUN (no authorization) | Procedure and exact configuration in `PROVIDER_VALIDATION.md`; requires a new explicit authorization and a credential |
+| Interceptor matched pilot | CONFIGURED, OFFLINE-VERIFIED | `benchmarks/interceptor-pilot.toml`: observation-only vs optimized interceptor, same provider/model/harness/recovery exposure/workload/isolation/accounting, no independent tool plugin, 9 matched pairs / 18 runs |
+| Evaluator adaptation | IMPLEMENTED | `benchmarks/eval_paired.py` loads `[interceptor]`, launches the interceptor per arm, attributes records to the run, preserves explicit/missing/failed usage, keeps optimization time, and reports request-boundary provenance separately from harness usage |
+| Measurement provenance | REQUEST-BOUNDARY ONLY | `interceptor_experiment.measurement` records requests, optimized messages, provider totals, missing usage, failed requests, optimization ms, request ids and stream outcomes; `verified_task_level_consumption=false`, hidden retries not claimed |
+| OpenCode 2.5.1 token semantics | VERSION-SPECIFIC OFFLINE EVIDENCE | Synthetic provider prompt=100/cached=40, completion=20/reasoning=5, total=120 produced `step_finish` input=60, output=15, cache.read=40, cache.write=0, reasoning=5. Registry keeps v2.4.5 history and marks v2.5.1 from this local probe, not a live request |
+
+### Offline verification evidence
+
+- `--dry-run --pilot benchmarks/interceptor-pilot.toml`: passes,
+  `configuration_equivalent=ok`, `ac14=EXPERIMENTAL`.
+- `--readiness-report --pilot benchmarks/interceptor-pilot.toml`:
+  `READY_FOR_AUTHORIZED_PILOT`, harness `opencode v2.5.1` verified, model
+  listed with request success unverified, runtime probes all passed including
+  offline interceptor arm separation, sole blocker `live_evaluation_not_authorized`.
+- Installed OpenCode 2.5.1 + installed ASEP wheel + synthetic upstream, using
+  the real selected model id and the Chat Completions package override:
+  observation-only relay returned the synthetic completion; optimized mode
+  reduced an eligible `shell` tool result, the harness invoked `asep_recover`
+  through MCP, and the exact original came back. Protected messages were
+  unchanged.
+- `tests/test_interceptor_eval.py` covers config loading, arm-config
+  separation observed on disk and in records, request attribution, missing and
+  failed usage, stop conditions, and version-specific token semantics.
+
+### Verification
+
+- Local: locked sync 0; ruff check/format 0; mypy strict 0 (19 source files);
+  **538 collected, all passed**; `pip-audit` 0; `uv build` 0.
+- Remote: GitHub Actions `verify` for the pushed baseline `c9129f0` is the last
+  remote evidence; these changes are not committed or pushed.
+
+Verdict: **READY_FOR_AUTHORIZED_PROVIDER_SMOKE**. AC-14 remains
+**EXPERIMENTAL**.

@@ -18,6 +18,7 @@ or no demonstrated token reduction).
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
 import json
 import os
@@ -26,6 +27,7 @@ import random
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -37,6 +39,7 @@ from dataclasses import asdict, dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
@@ -103,6 +106,36 @@ TOKEN_SEMANTICS_DOC: dict[str, object] = {
 }
 
 
+# Version-specific evidence only: a harness version without an entry stays
+# UNVERIFIED instead of inheriting another version's claim.
+TOKEN_SEMANTICS_BY_VERSION: dict[str, dict[str, object]] = {
+    "v2.4.5": TOKEN_SEMANTICS_DOC,
+    "v2.5.1": {
+        "version": "v2.5.1",
+        "provider": "opencode",
+        "source": (
+            "offline synthetic-provider probe (2026-12-10): the provider reported "
+            "prompt=100 with cached=40, completion=20 with reasoning=5, total=120; "
+            "opencode v2.5.1 step_finish emitted input=60, output=15, cache.read=40, "
+            "cache.write=0, reasoning=5. Same exclusive-component interpretation as "
+            "v2.4.5; this is a local probe, not a live provider request"
+        ),
+        "claims": OPENCODE_TOKEN_SEMANTICS,
+        "normalization": TOKEN_SEMANTICS_DOC["normalization"],
+        "validated_components": {
+            "cache.read": "separate prompt component (synthetic-provider probe)",
+            "reasoning": "separate output component (synthetic-provider probe)",
+        },
+        "unvalidated_claims": TOKEN_SEMANTICS_DOC["unvalidated_claims"],
+    },
+}
+
+
+def token_semantics_doc(harness_version: str) -> dict[str, object] | None:
+    token = _version_token(harness_version)
+    return TOKEN_SEMANTICS_BY_VERSION.get(f"v{token}") if token else None
+
+
 def _version_token(value: str) -> str:
     """The numeric version inside strings like 'opencode v2.4.5'."""
     match = re.search(r"(\d+\.\d+\.\d+)", value or "")
@@ -154,16 +187,15 @@ def validate_token_semantics(
     UsageEvent, so only the cache-read and reasoning subset relationships can
     be validated from evidence. Unvalidated is unverified, never assumed.
     """
-    documented = str(TOKEN_SEMANTICS_DOC["version"])
+    doc = token_semantics_doc(harness_version)
+    documented = str(doc["version"]) if doc is not None else ""
     checked = cache_read = reasoning = 0
     violations: list[str] = []
     reasons: list[str] = []
     if not harness_version or harness_version == "opencode unavailable":
         reasons.append("harness version unknown")
-    elif _version_token(harness_version) != _version_token(documented):
-        reasons.append(
-            f"harness version {harness_version!r} does not match documented {documented!r}"
-        )
+    elif doc is None:
+        reasons.append(f"no version-specific token semantics evidence for {harness_version!r}")
     for event in events:
         if event.provenance != "measured":
             continue
@@ -265,12 +297,15 @@ ASEP_ARM_NOTE = (
 )
 
 
-def prompt_for(task: Task, arm: str) -> str:
+def prompt_for(task: Task, arm: str, *, interceptor: bool = False) -> str:
     """The same objective for both arms; only treatment availability differs.
 
-    The native baseline never mentions or requires ASEP. The candidate arm
-    keeps every native capability and additionally has ASEP installed.
+    In interceptor experiments both arms already have identical recovery-tool
+    exposure, so the prompt is identical too: only the interceptor's
+    optimization setting differs.
     """
+    if interceptor:
+        return task.prompt
     if arm == "asep":
         return task.prompt + ASEP_ARM_NOTE
     return task.prompt
@@ -662,6 +697,26 @@ class PilotConfigError(ValueError):
 
 
 @dataclass(frozen=True)
+class InterceptorPlan:
+    """Request-interceptor arms for a matched evaluation.
+
+    Baseline is the observation-only interceptor; treatment is the same
+    interceptor with optimization enabled. Both arms share the provider,
+    model, harness version, recovery-tool exposure, workload, isolation and
+    accounting boundary. No independent tool plugin is installed.
+    """
+
+    upstream_url: str
+    recovery_surface: str = "mcp"
+    provider_id: str = "opencode"
+    model_id: str = "subq-savant-1.4-free"
+
+    @property
+    def arm_configs(self) -> tuple[str, str]:
+        return ("interceptor-observe", "interceptor-optimize")
+
+
+@dataclass(frozen=True)
 class PilotConfig:
     path: Path
     harness: str
@@ -684,6 +739,7 @@ class PilotConfig:
     require_configuration_equivalence: bool
     isolation: str
     commands: dict[str, str]
+    interceptor: InterceptorPlan | None = None
 
     def planned_pairs(self) -> list[tuple[str, int]]:
         return [(task_id, trial) for task_id in self.tasks for trial in range(self.trials)]
@@ -716,6 +772,19 @@ class PilotConfig:
                 "require_configuration_equivalence": self.require_configuration_equivalence,
             },
             "environment": {"isolation": self.isolation},
+            "interceptor": (
+                {
+                    "mode": "request",
+                    "upstream_url": self.interceptor.upstream_url,
+                    "recovery_surface": self.interceptor.recovery_surface,
+                    "provider_id": self.interceptor.provider_id,
+                    "model_id": self.interceptor.model_id,
+                    "arms": list(self.interceptor.arm_configs),
+                    "independent_tool_plugin": False,
+                }
+                if self.interceptor is not None
+                else None
+            ),
         }
 
 
@@ -821,6 +890,49 @@ def load_pilot_config(path: Path) -> PilotConfig:
     environment = _pilot_table(raw, "environment")
     isolation = str(environment.get("isolation", "unknown"))
 
+    interceptor_raw = raw.get("interceptor")
+    interceptor: InterceptorPlan | None = None
+    if interceptor_raw is not None:
+        if not isinstance(interceptor_raw, dict):
+            raise PilotConfigError("[interceptor] must be a table")
+        if interceptor_raw.get("mode", "request") != "request":
+            raise PilotConfigError("[interceptor] mode must be 'request'")
+        upstream_url = interceptor_raw.get("upstream_url")
+        if not isinstance(upstream_url, str) or not upstream_url:
+            raise PilotConfigError("[interceptor] upstream_url is required")
+        parts = urlsplit(upstream_url)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            raise PilotConfigError("[interceptor] upstream_url must be an http(s) URL")
+        if parts.username or parts.password or parts.query or parts.fragment:
+            raise PilotConfigError(
+                "[interceptor] upstream_url must not embed credentials, query or fragment"
+            )
+        recovery_surface = interceptor_raw.get("recovery_surface", "mcp")
+        if recovery_surface not in ("mcp", "cli"):
+            raise PilotConfigError("[interceptor] recovery_surface must be 'mcp' or 'cli'")
+        provider_id = interceptor_raw.get("provider_id", "opencode")
+        model_id = interceptor_raw.get("model_id", "subq-savant-1.4-free")
+        if not isinstance(provider_id, str) or not provider_id:
+            raise PilotConfigError("[interceptor] provider_id must be non-empty")
+        if not isinstance(model_id, str) or not model_id:
+            raise PilotConfigError("[interceptor] model_id must be non-empty")
+        if model != f"{provider_id}/{model_id}":
+            raise PilotConfigError(
+                "[interceptor] provider_id/model_id must match [harness] model; "
+                "no silent substitution"
+            )
+        if interceptor_raw.get("independent_tool_plugin", False) is not False:
+            raise PilotConfigError(
+                "[interceptor] independent_tool_plugin must be false: the experiment "
+                "attributes the effect to this interceptor"
+            )
+        interceptor = InterceptorPlan(
+            upstream_url=upstream_url,
+            recovery_surface=str(recovery_surface),
+            provider_id=provider_id,
+            model_id=model_id,
+        )
+
     return PilotConfig(
         path=path,
         harness=name,
@@ -853,6 +965,7 @@ def load_pilot_config(path: Path) -> PilotConfig:
         ),
         isolation=isolation,
         commands={str(k): str(v) for k, v in commands.items()},
+        interceptor=interceptor,
     )
 
 
@@ -1124,7 +1237,7 @@ def _runtime_gaps(
 
 
 def _runtime_classification(
-    runtime: dict[str, bool | None] | None,
+    runtime: dict[str, bool | None] | None, *, interceptor: bool = False
 ) -> dict[str, str]:
     """What each runtime probe actually establishes, never more.
 
@@ -1141,7 +1254,9 @@ def _runtime_classification(
 
     return {
         "offline_bridge_fixture": state("bridge_operation"),
-        "opencode_plugin_loading": state("arm_separation"),
+        ("interceptor_arm_separation" if interceptor else "opencode_plugin_loading"): state(
+            "arm_separation"
+        ),
         "model_driven_callback": "unknown",
     }
 
@@ -1344,7 +1459,9 @@ def pilot_readiness(
             "runtime": {
                 "state": runtime_state,
                 "probes": runtime or {},
-                "classification": _runtime_classification(runtime),
+                "classification": _runtime_classification(
+                    runtime, interceptor=config.interceptor is not None
+                ),
             },
             "dry_run": {"state": dry_state, "detail": dry_run_detail},
             "authorized_pilot": {
@@ -1397,7 +1514,12 @@ def _offline_validation(pilot: PilotConfig, harness_version: str) -> tuple[bool,
     """
     selected = [t for t in TASKS if t.task_id in set(pilot.tasks)]
     try:
-        records = _dry_run_records(seed=pilot.seed, tasks=selected, trials=pilot.trials)
+        records = _dry_run_records(
+            seed=pilot.seed,
+            tasks=selected,
+            trials=pilot.trials,
+            arm_configs=_expected_arm_configs(pilot),
+        )
         report = build_report(
             records,
             model="dry-run-synthetic",
@@ -1412,7 +1534,9 @@ def _offline_validation(pilot: PilotConfig, harness_version: str) -> tuple[bool,
     return True, f"pass (ac14={report['ac14']})"
 
 
-def _runtime_acceptance_now() -> tuple[dict[str, bool | None] | None, str]:
+def _runtime_acceptance_now(
+    *, interceptor: bool = False
+) -> tuple[dict[str, bool | None] | None, str]:
     """Mandatory runtime acceptance for the effective execution configuration.
 
     Evidence is requested under the current sandbox/runtime signature, so a
@@ -1421,6 +1545,19 @@ def _runtime_acceptance_now() -> tuple[dict[str, bool | None] | None, str]:
     """
     if not shutil.which("bwrap"):
         return None, "runtime probes were not evaluated: bubblewrap is unavailable"
+    if interceptor:
+        # The arm-separation probe differs from the plugin-mode probe, so the
+        # plugin-mode cache must never be reused for an interceptor pilot.
+        runtime = _runtime_evidence(interceptor=True)
+        missing, unproven = _runtime_gaps(runtime)
+        if missing or unproven:
+            details = []
+            if missing:
+                details.append("missing: " + ", ".join(missing))
+            if unproven:
+                details.append("not passed: " + ", ".join(unproven))
+            return runtime, "mandatory runtime probes are incomplete (" + "; ".join(details) + ")"
+        return runtime, ""
     signature = _sandbox_signature()
     runtime = _cached_runtime_validation(signature)
     evidence_signature = getattr(runtime, "signature", None)
@@ -1447,7 +1584,7 @@ def _runtime_acceptance_now() -> tuple[dict[str, bool | None] | None, str]:
 def _pilot_readiness_now(pilot: PilotConfig, harness_version: str) -> dict[str, Any]:
     """The single readiness policy used by reporting and execution."""
     dry_ok, dry_state = _offline_validation(pilot, harness_version)
-    runtime, _ = _runtime_acceptance_now()
+    runtime, _ = _runtime_acceptance_now(interceptor=pilot.interceptor is not None)
     return pilot_readiness(
         pilot,
         harness_version=harness_version,
@@ -1569,6 +1706,16 @@ class RunRecord:
     token_semantics_detail: str = ""
     context_sizing: str = "unknown"  # contextTokens is not exposed by step_finish
     usage_diagnosis: str = ""  # verified | contradicted | malformed | missing | unverified
+    # Request-boundary provenance from the interceptor (never task-level).
+    interceptor_requests: int = 0
+    interceptor_optimized_messages: int = 0
+    interceptor_provider_total: int | None = None
+    interceptor_provider_missing: int = 0
+    interceptor_failed_requests: int = 0
+    interceptor_optimization_ms: int = 0
+    interceptor_request_ids: tuple[str, ...] = ()
+    interceptor_stream_outcomes: dict[str, int] = field(default_factory=dict)
+    interceptor_record_sha256: str = ""
 
 
 @dataclass(frozen=True)
@@ -2214,6 +2361,122 @@ def _runtime_bridge(root: Path, home: Path) -> bool | None:
     )
 
 
+_INTERCEPTOR_ARM_PROBE = r"""
+import asyncio, json, sys
+from pathlib import Path
+import httpx2
+from asep.interceptor import InterceptorConfig, RequestInterceptor
+
+WORKSPACE = Path(sys.argv[1])
+PYTEST_OUTPUT = "\n".join(
+    [
+        "============================= test session starts ==============================",
+        "collected 80 items",
+        *[f"tests/test_mod_{i}.py .... [ {i}%]" for i in range(40)],
+        "=================================== FAILURES ===================================",
+        "_________________________________ test_failure _________________________________",
+        "    def test_failure():",
+        ">       assert 1 == 2",
+        "E       assert 1 == 2",
+        "========================= 1 failed, 79 passed in 1.23s =========================",
+        "exit code: 1",
+    ]
+) + "\n"
+PAYLOAD = {
+    "model": "probe",
+    "messages": [
+        {"role": "user", "content": "probe"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {
+                        "name": "shell",
+                        "arguments": json.dumps({"command": "pytest -v"}),
+                    },
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "name": "shell", "content": PYTEST_OUTPUT},
+    ],
+}
+
+async def once(optimize):
+    record = WORKSPACE / ("treatment.jsonl" if optimize else "baseline.jsonl")
+    seen = {}
+
+    def handler(request):
+        seen["body"] = request.content
+        return httpx2.Response(
+            200, headers={"content-type": "application/json"}, content=b'{"choices":[]}'
+        )
+
+    config = InterceptorConfig(
+        upstream_url="https://upstream.test/v1/chat/completions",
+        workspace=WORKSPACE,
+        optimize=optimize,
+        recovery_surface="cli" if optimize else None,
+        record_path=record,
+    )
+    app = RequestInterceptor(config, transport=httpx2.MockTransport(handler)).app()
+    async with httpx2.AsyncClient(
+        transport=httpx2.ASGITransport(app=app), base_url="http://probe"
+    ) as client:
+        await client.post(
+            "/v1/chat/completions", content=json.dumps(PAYLOAD).encode()
+        )
+    rows = (
+        [json.loads(line) for line in record.read_text().splitlines()]
+        if record.exists()
+        else []
+    )
+    return {
+        "optimized": rows[0]["optimized_messages"] if rows else None,
+        "marker": b"asep-filtered:" in seen.get("body", b""),
+    }
+
+async def main():
+    baseline = await once(False)
+    treatment = await once(True)
+    print(json.dumps({"baseline": baseline, "treatment": treatment}))
+
+asyncio.run(main())
+"""
+
+
+def _runtime_interceptor_arm_separation(root: Path, home: Path) -> bool | None:
+    """Offline separation of observation-only versus optimizing interceptor.
+
+    Runs the real interceptor under the sandbox with a synthetic upstream
+    transport and CLI recovery. It establishes arm separation only; it is not
+    a model-driven OpenCode callback and not a provider request.
+    """
+    workspace = root / "interceptor-arm-ws"
+    workspace.mkdir()
+    proc = _run_in_sandbox(
+        [sys.executable, "-c", _INTERCEPTOR_ARM_PROBE, str(workspace)],
+        workspace=workspace,
+        home=home,
+        env_extra={"PYTHONDONTWRITEBYTECODE": "1"},
+    )
+    try:
+        out = json.loads(proc.stdout.strip().splitlines()[-1])
+    except (IndexError, json.JSONDecodeError):
+        return False
+    baseline = out.get("baseline") or {}
+    treatment = out.get("treatment") or {}
+    return (
+        proc.returncode == 0
+        and baseline.get("optimized") == 0
+        and baseline.get("marker") is False
+        and treatment.get("optimized") == 1
+        and treatment.get("marker") is True
+    )
+
+
 def _runtime_arm_separation(root: Path, home: Path) -> bool | None:
     """Actual OpenCode plugin loading, not a model-driven callback.
 
@@ -2253,7 +2516,7 @@ def _runtime_arm_separation(root: Path, home: Path) -> bool | None:
     return loads_asep(asep_arm, asep_home) and not loads_asep(native, native_home)
 
 
-def _runtime_evidence() -> dict[str, bool | None]:
+def _runtime_evidence(*, interceptor: bool = False) -> dict[str, bool | None]:
     """Mandatory runtime probes in the effective execution environment.
 
     None means the probe could not be executed: it is never treated as PASS.
@@ -2279,7 +2542,11 @@ def _runtime_evidence() -> dict[str, bool | None]:
         results["tool_filter"] = _sandbox_tool_filter(workspace, home)
         results["recovery"] = _sandbox_recovery(workspace, home)
         results["bridge_operation"] = _runtime_bridge(root, home)
-        results["arm_separation"] = _runtime_arm_separation(root, home)
+        results["arm_separation"] = (
+            _runtime_interceptor_arm_separation(root, home)
+            if interceptor
+            else _runtime_arm_separation(root, home)
+        )
     finally:
         shutil.rmtree(root, ignore_errors=True)
     return results
@@ -2410,6 +2677,13 @@ def _arm_order(seed: int, task_id: str, trial: int) -> tuple[str, str]:
     arms = ["native", "asep"]
     rng.shuffle(arms)
     return arms[0], arms[1]
+
+
+def _expected_arm_configs(pilot: PilotConfig | None) -> tuple[str, str]:
+    """Declared arm configurations; baseline first, treatment second."""
+    if pilot is not None and pilot.interceptor is not None:
+        return pilot.interceptor.arm_configs
+    return ("baseline", "asep-plugin")
 
 
 def install_asep_arm(workdir: Path) -> None:
@@ -2632,6 +2906,192 @@ def _recover_exact(workspace: Path, ref: str) -> bytes | None:
     return result.data
 
 
+@dataclass(frozen=True)
+class InterceptorMeasurement:
+    """Request-boundary provenance from one run's interceptor records.
+
+    This is what the interceptor observed for this run only. It never claims
+    hidden provider-side requests, retries or verified task-level
+    consumption.
+    """
+
+    requests: int = 0
+    optimized_messages: int = 0
+    provider_totals: tuple[int, ...] = ()
+    provider_missing: int = 0
+    failed_requests: int = 0
+    optimization_ms: int = 0
+    optimization_active_records: int = 0
+    optimization_inactive_records: int = 0
+    request_ids: tuple[str, ...] = ()
+    stream_outcomes: dict[str, int] = field(default_factory=dict)
+    malformed_records: int = 0
+    record_sha256: str = ""
+
+    @property
+    def provider_total(self) -> int | None:
+        return sum(self.provider_totals) if self.provider_totals else None
+
+
+def _read_interceptor_records(path: Path) -> InterceptorMeasurement:
+    """Read interceptor JSONL without repairing malformed or missing data."""
+    if not path.exists():
+        return InterceptorMeasurement()
+    raw = path.read_bytes()
+    requests = optimized = missing = failed = optimization_ms = 0
+    active = inactive = malformed = 0
+    totals: list[int] = []
+    request_ids: list[str] = []
+    outcomes: dict[str, int] = {}
+    for line in raw.decode("utf-8", errors="replace").splitlines():
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            malformed += 1
+            continue
+        if not isinstance(record, dict):
+            malformed += 1
+            continue
+        requests += 1
+        request_id = record.get("request_id")
+        if isinstance(request_id, str) and request_id:
+            request_ids.append(request_id)
+        messages = record.get("optimized_messages")
+        if isinstance(messages, int) and not isinstance(messages, bool):
+            optimized += messages
+        usage = record.get("provider_usage")
+        total = usage.get("single_count_total") if isinstance(usage, dict) else None
+        if isinstance(total, int) and not isinstance(total, bool):
+            totals.append(total)
+        else:
+            missing += 1
+        status = record.get("status_code")
+        if record.get("error") is not None or not isinstance(status, int) or status >= 400:
+            failed += 1
+        elapsed = record.get("optimization_ms")
+        if isinstance(elapsed, int) and not isinstance(elapsed, bool):
+            optimization_ms += elapsed
+            active += 1
+        elif elapsed is None:
+            inactive += 1
+        outcome = record.get("stream_outcome")
+        if isinstance(outcome, str) and outcome:
+            outcomes[outcome] = outcomes.get(outcome, 0) + 1
+    return InterceptorMeasurement(
+        requests=requests,
+        optimized_messages=optimized,
+        provider_totals=tuple(totals),
+        provider_missing=missing,
+        failed_requests=failed,
+        optimization_ms=optimization_ms,
+        optimization_active_records=active,
+        optimization_inactive_records=inactive,
+        request_ids=tuple(request_ids),
+        stream_outcomes=outcomes,
+        malformed_records=malformed,
+        record_sha256=hashlib.sha256(raw).hexdigest() if raw else "",
+    )
+
+
+def _attach_interceptor(record: RunRecord, measurement: InterceptorMeasurement) -> RunRecord:
+    record.interceptor_requests = measurement.requests
+    record.interceptor_optimized_messages = measurement.optimized_messages
+    record.interceptor_provider_total = measurement.provider_total
+    record.interceptor_provider_missing = measurement.provider_missing
+    record.interceptor_failed_requests = measurement.failed_requests
+    record.interceptor_optimization_ms = measurement.optimization_ms
+    record.interceptor_request_ids = measurement.request_ids
+    record.interceptor_stream_outcomes = dict(measurement.stream_outcomes)
+    record.interceptor_record_sha256 = measurement.record_sha256
+    return record
+
+
+def _free_loopback_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _wait_loopback(port: int, process: subprocess.Popen[str], *, timeout_s: float = 30) -> None:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            detail = process.stderr.read() if process.stderr is not None else ""
+            raise RuntimeError(f"interceptor exited early: {detail[-300:]}")
+        with socket.socket() as sock:
+            if sock.connect_ex(("127.0.0.1", port)) == 0:
+                return
+        time.sleep(0.05)
+    raise TimeoutError(f"interceptor did not listen on 127.0.0.1:{port}")
+
+
+def _stop_interceptor(process: subprocess.Popen[str]) -> None:
+    process.terminate()
+    try:
+        process.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+
+
+def _write_interceptor_config(workdir: Path, plan: InterceptorPlan, port: int) -> None:
+    """Project-scoped harness config: provider base URL plus recovery tool.
+
+    Both arms get the identical recovery-tool exposure and no independent
+    tool plugin, so the only difference is the interceptor's optimization.
+    """
+    config = {
+        "providers": {
+            plan.provider_id: {
+                "settings": {"baseURL": f"http://127.0.0.1:{port}/v1"},
+            }
+        },
+        "mcp": {
+            "servers": {
+                "asep": {
+                    "type": "local",
+                    "command": [sys.executable, "-m", "asep", "mcp", "--workspace", "."],
+                    "cwd": ".",
+                    "codemode": False,
+                }
+            }
+        },
+    }
+    (workdir / "opencode.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+
+
+def _interceptor_arm_configuration(
+    workdir: Path, arm: str, plan: InterceptorPlan, record_path: Path
+) -> tuple[str, bool | None]:
+    """Observe the arm on disk and in its records, never from the label."""
+    baseline, treatment = plan.arm_configs
+    expected = treatment if arm == "asep" else baseline
+    try:
+        config = json.loads((workdir / "opencode.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return expected, False
+    provider = (config.get("providers") or {}).get(plan.provider_id) or {}
+    base_url = str((provider.get("settings") or {}).get("baseURL") or "")
+    mcp = ((config.get("mcp") or {}).get("servers") or {}).get("asep") or {}
+    command = mcp.get("command") if isinstance(mcp, dict) else None
+    configured = (
+        base_url.startswith("http://127.0.0.1:")
+        and mcp.get("type") == "local"
+        and isinstance(command, list)
+        and "mcp" in command
+    )
+    measurement = _read_interceptor_records(record_path)
+    if measurement.requests == 0:
+        return expected, None
+    if arm == "asep":
+        mode_ok = measurement.optimization_active_records == measurement.requests
+    else:
+        mode_ok = measurement.optimization_active_records == 0
+    return expected, bool(configured and mode_ok and measurement.malformed_records == 0)
+
+
 def run_live(
     task: Task,
     arm: str,
@@ -2642,6 +3102,7 @@ def run_live(
     order_index: int = 0,
     harness_version: str = "",
     timeout_s: int = TIMEOUT_S,
+    interceptor: InterceptorPlan | None = None,
 ) -> RunRecord:
     tmp = Path(tempfile.mkdtemp(prefix=f"asep-eval-{task.task_id}-{arm}-"))
     oracle_root = Path(tempfile.mkdtemp(prefix=f"asep-oracle-{task.task_id}-{arm}-"))
@@ -2650,15 +3111,52 @@ def run_live(
     started = time.time()
     arm_config = "baseline"
     arm_config_verified: bool | None = None
+    interceptor_process: subprocess.Popen[str] | None = None
+    interceptor_record = tmp / ".asep" / "intercept.jsonl"
+    interceptor_measurement = InterceptorMeasurement()
     try:
         task.build(tmp)
         # Authoritative oracle fixtures live outside the model's writable
         # scope for the whole run (C05).
         _snapshot_oracle_fixtures(tmp, oracle_root, task.mutable)
         fixture_hash = _fixture_hash(tmp)
-        if arm == "asep":
-            install_asep_arm(tmp)
-        arm_config, arm_config_verified = _arm_configuration(tmp, arm)
+        if interceptor is not None:
+            port = _free_loopback_port()
+            interceptor_command = [
+                sys.executable,
+                "-m",
+                "asep",
+                "intercept",
+                "--workspace",
+                str(tmp),
+                "--upstream",
+                interceptor.upstream_url,
+                "--port",
+                str(port),
+                "--record",
+                str(interceptor_record),
+            ]
+            if arm == "asep":
+                interceptor_command += [
+                    "--optimize",
+                    "--recovery-surface",
+                    interceptor.recovery_surface,
+                ]
+            interceptor_process = subprocess.Popen(
+                interceptor_command,
+                cwd=tmp,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            _wait_loopback(port, interceptor_process)
+            _write_interceptor_config(tmp, interceptor, port)
+            arm_config = interceptor.arm_configs[1] if arm == "asep" else interceptor.arm_configs[0]
+            arm_config_verified = None
+        else:
+            if arm == "asep":
+                install_asep_arm(tmp)
+            arm_config, arm_config_verified = _arm_configuration(tmp, arm)
         cmd = [
             "opencode",
             "--standalone",
@@ -2669,7 +3167,7 @@ def run_live(
             "json",
             "-m",
             model,
-            prompt_for(task, arm),
+            prompt_for(task, arm, interceptor=interceptor is not None),
         ]
         # Isolation is mandatory for a live run, and the evidence must match
         # the effective configuration actually being executed: no sandbox, no
@@ -2723,7 +3221,15 @@ def run_live(
                 arm, partial, tmp, tool_calls=parsed.tool_calls, task=task
             )
             instrumentation_s = time.perf_counter() - evidence_started
-            return _record_from_events(
+            if interceptor is not None:
+                if interceptor_process is not None:
+                    _stop_interceptor(interceptor_process)
+                    interceptor_process = None
+                interceptor_measurement = _read_interceptor_records(interceptor_record)
+                arm_config, arm_config_verified = _interceptor_arm_configuration(
+                    tmp, arm, interceptor, interceptor_record
+                )
+            timeout_record = _record_from_events(
                 task,
                 arm,
                 trial,
@@ -2748,7 +3254,16 @@ def run_live(
                 isolated=ready_marker.is_file(),
                 instrumentation_s=instrumentation_s,
             )
+            return _attach_interceptor(timeout_record, interceptor_measurement)
         wall = time.time() - started
+        if interceptor is not None:
+            if interceptor_process is not None:
+                _stop_interceptor(interceptor_process)
+                interceptor_process = None
+            interceptor_measurement = _read_interceptor_records(interceptor_record)
+            arm_config, arm_config_verified = _interceptor_arm_configuration(
+                tmp, arm, interceptor, interceptor_record
+            )
         parsed = parse_opencode_stream(proc.stdout, run_id)
         semantics = validate_token_semantics(parsed.events, harness_version)
         modified = _oracle_modified(tmp, oracle_root)
@@ -2768,7 +3283,7 @@ def run_live(
             arm, proc.stdout, tmp, tool_calls=parsed.tool_calls, task=task
         )
         instrumentation_s = time.perf_counter() - evidence_started
-        return _record_from_events(
+        record = _record_from_events(
             task,
             arm,
             trial,
@@ -2791,6 +3306,7 @@ def run_live(
             isolated=ready_marker.is_file(),
             instrumentation_s=instrumentation_s,
         )
+        return _attach_interceptor(record, interceptor_measurement)
     except (OSError, RuntimeError) as exc:
         return RunRecord(
             task_id=task.task_id,
@@ -2813,6 +3329,8 @@ def run_live(
             order_index=order_index,
         )
     finally:
+        if interceptor_process is not None:
+            _stop_interceptor(interceptor_process)
         shutil.rmtree(tmp, ignore_errors=True)
         shutil.rmtree(oracle_root, ignore_errors=True)
         shutil.rmtree(sandbox_home, ignore_errors=True)
@@ -3284,7 +3802,8 @@ def build_report(
                 config_incomplete = True
                 continue
             native_run, asep_run = by_arm["native"], by_arm["asep"]
-            if native_run.arm_config != "baseline" or asep_run.arm_config != "asep-plugin":
+            baseline_config, treatment_config = _expected_arm_configs(pilot)
+            if native_run.arm_config != baseline_config or asep_run.arm_config != treatment_config:
                 config_mismatch = True
             if native_run.fixture_hash != asep_run.fixture_hash:
                 config_mismatch = True
@@ -3487,6 +4006,66 @@ def build_report(
         else "multi-trial paired sample; see per-task strata before claiming eligibility"
     )
     pilot_tasks = list(pilot.tasks) if pilot is not None else [t.task_id for t in TASKS]
+    interceptor_records = [r for r in records if r.interceptor_requests]
+    observed_provider_totals = [
+        r.interceptor_provider_total
+        for r in interceptor_records
+        if r.interceptor_provider_total is not None
+    ]
+    interceptor_measurement = {
+        "runs_with_records": len(interceptor_records),
+        "requests": sum(r.interceptor_requests for r in interceptor_records),
+        "optimized_messages": sum(r.interceptor_optimized_messages for r in interceptor_records),
+        "provider_reported_total_observed": (
+            sum(observed_provider_totals) if observed_provider_totals else None
+        ),
+        "provider_usage_missing": sum(r.interceptor_provider_missing for r in interceptor_records),
+        "failed_or_interrupted_requests": sum(
+            r.interceptor_failed_requests for r in interceptor_records
+        ),
+        "optimization_ms": sum(r.interceptor_optimization_ms for r in interceptor_records),
+        "request_ids": sorted(
+            {request_id for r in interceptor_records for request_id in r.interceptor_request_ids}
+        ),
+        "stream_outcomes": {
+            outcome: sum(r.interceptor_stream_outcomes.get(outcome, 0) for r in interceptor_records)
+            for outcome in sorted(
+                {o for r in interceptor_records for o in r.interceptor_stream_outcomes}
+            )
+        },
+        "scope": "interceptor_observed_request",
+        "verified_task_level_consumption": False,
+        "hidden_provider_retries_visible": False,
+        "note": (
+            "request-boundary usage only: failed attempts stay counted as failures, "
+            "missing usage stays missing, and no hidden provider-side request or "
+            "retry is claimed visible"
+        ),
+    }
+    interceptor_experiment = (
+        {
+            "mode": "request",
+            "baseline": pilot.interceptor.arm_configs[0],
+            "treatment": pilot.interceptor.arm_configs[1],
+            "provider_id": pilot.interceptor.provider_id,
+            "model_id": pilot.interceptor.model_id,
+            "recovery_surface": pilot.interceptor.recovery_surface,
+            "upstream_url": pilot.interceptor.upstream_url,
+            "independent_tool_plugin": False,
+            "matched_fields": [
+                "provider",
+                "model",
+                "harness_version",
+                "recovery_tool_exposure",
+                "workload",
+                "isolation_policy",
+                "accounting_boundary",
+            ],
+            "measurement": interceptor_measurement,
+        }
+        if pilot is not None and pilot.interceptor is not None
+        else None
+    )
     return {
         "kind": "asep-paired-evaluation",
         "mode": mode,
@@ -3537,6 +4116,7 @@ def build_report(
                 },
             },
         },
+        "interceptor_experiment": interceptor_experiment,
         "runtime": {
             "harness_version": harness_version,
             "harness_version_known": bool(harness_version)
@@ -3547,12 +4127,20 @@ def build_report(
         },
         "token_semantics": {
             "parser_assumptions": OPENCODE_TOKEN_SEMANTICS,
-            "normalization": TOKEN_SEMANTICS_DOC["normalization"],
+            "normalization": (token_semantics_doc(harness_version) or TOKEN_SEMANTICS_DOC)[
+                "normalization"
+            ],
             "harness_version": harness_version,
-            "documented_version": TOKEN_SEMANTICS_DOC["version"],
-            "source": TOKEN_SEMANTICS_DOC["source"],
-            "validated_components": TOKEN_SEMANTICS_DOC["validated_components"],
-            "unvalidated_claims": TOKEN_SEMANTICS_DOC["unvalidated_claims"],
+            "documented_version": (token_semantics_doc(harness_version) or TOKEN_SEMANTICS_DOC)[
+                "version"
+            ],
+            "source": (token_semantics_doc(harness_version) or TOKEN_SEMANTICS_DOC)["source"],
+            "validated_components": (token_semantics_doc(harness_version) or TOKEN_SEMANTICS_DOC)[
+                "validated_components"
+            ],
+            "unvalidated_claims": (token_semantics_doc(harness_version) or TOKEN_SEMANTICS_DOC)[
+                "unvalidated_claims"
+            ],
             "cache_write_accounting": ("normalized as a separate prompt component (other_tokens)"),
             # step_finish serializes SessionUsage.record().tokens, which may be
             # context-sized when contextTokens is defined. The CLI event does
@@ -3561,9 +4149,7 @@ def build_report(
             "context_sizing": "unknown",
             "verified_against_harness": (
                 harness_version
-                if token_semantics is True
-                and _version_token(harness_version)
-                == _version_token(str(TOKEN_SEMANTICS_DOC["version"]))
+                if token_semantics is True and token_semantics_doc(harness_version) is not None
                 else None
             ),
             "verification": _tri(token_semantics),
@@ -3680,7 +4266,11 @@ def build_report(
 
 
 def _dry_run_records(
-    seed: int = DEFAULT_SEED, *, tasks: list[Task] | None = None, trials: int = 1
+    seed: int = DEFAULT_SEED,
+    *,
+    tasks: list[Task] | None = None,
+    trials: int = 1,
+    arm_configs: tuple[str, str] = ("baseline", "asep-plugin"),
 ) -> list[RunRecord]:
     """Validate fixtures/oracles/aggregation without any model call."""
     records: list[RunRecord] = []
@@ -3715,7 +4305,7 @@ def _dry_run_records(
                             fixture_hash=fixture_hash,
                             usage_complete=True,
                             usage_state="measured",
-                            arm_config="asep-plugin" if arm == "asep" else "baseline",
+                            arm_config=(arm_configs[1] if arm == "asep" else arm_configs[0]),
                             arm_config_verified=True,
                             isolated=None,
                             oracle_intact=True,
@@ -3846,7 +4436,12 @@ def main(argv: list[str] | None = None) -> int:
         selected = [by_id[task_id] for task_id in pilot.tasks]
 
     if args.dry_run:
-        records = _dry_run_records(seed=seed, tasks=selected, trials=trials)
+        records = _dry_run_records(
+            seed=seed,
+            tasks=selected,
+            trials=trials,
+            arm_configs=_expected_arm_configs(pilot),
+        )
         report = build_report(
             records,
             model="dry-run-synthetic",
@@ -3885,10 +4480,15 @@ def main(argv: list[str] | None = None) -> int:
     interrupted = False
     stop_reason = ""
     if pilot is not None:
+        run_fn = (
+            functools.partial(run_live, interceptor=pilot.interceptor)
+            if pilot.interceptor is not None
+            else run_live
+        )
         outcome = _execute_schedule(
             pilot,
             selected,
-            run_fn=run_live,
+            run_fn=run_fn,
             model=str(model),
             env_fingerprint=fingerprint,
             harness_version=version,
