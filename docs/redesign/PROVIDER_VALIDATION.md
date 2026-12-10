@@ -20,7 +20,8 @@ Selected model: `opencode/subq-savant-1.4-free`.
 The model's native protocol is Responses, so the supported Chat Completions
 configuration must declare the model-level package override. That is an
 explicit OpenCode configuration interface, not an endpoint guess or an auth
-bypass.
+bypass. The evaluator writes exactly this shape (`_write_interceptor_config`)
+and verifies it on disk before accepting an arm.
 
 ## Exact supported configuration (no credentials)
 
@@ -86,6 +87,51 @@ If the provider rejects the request, report `BLOCKED_BY_PROVIDER` with the exact
 status and message. If usage is missing, the pilot is `BLOCKED_BY_MEASUREMENT`
 for complete accounting even if the request succeeded.
 
+## Provider smoke evidence and gate
+
+Offline readiness is not provider compatibility. A listed model and a
+successful synthetic upstream establish configuration and routing only. The
+interceptor pilot may not start until a separately authorized smoke has
+succeeded and its evidence has been recorded at
+`benchmarks/results/provider-smoke.json` (override with
+`[interceptor] provider_smoke`).
+
+The evaluator only consumes this artifact; it never creates, retries or
+substitutes it. Required shape:
+
+```jsonc
+{
+  "kind": "asep-provider-smoke",
+  "status": "passed",                    // or "failed"
+  "provider_id": "opencode",
+  "model_id": "subq-savant-1.4-free",
+  "upstream_url": "https://opencode.ai/inference/openai/v1/chat/completions",
+  "harness_version": "opencode v2.5.1",
+  "requests": 1,
+  "stream_outcomes": { "complete": 1 },
+  "provider_usage": "present",           // "unavailable" keeps the pilot blocked
+  "record_path": "benchmarks/results/provider-smoke.intercept.jsonl",
+  "record_sha256": "<sha256 of that interceptor record file>"
+}
+```
+
+The referenced record file is the interceptor's raw request-boundary JSONL from
+the smoke run. Readiness re-reads it, verifies the digest, the request count,
+finalization, attribution, provenance and completed stream, and rejects a
+self-declared digest or a usage claim the records do not contain.
+
+Readiness is then one of:
+
+| State | Meaning |
+|---|---|
+| `READY_FOR_AUTHORIZED_PROVIDER_SMOKE` | no smoke evidence yet (or it is invalid); only the smoke may be authorized |
+| `BLOCKED_BY_PROVIDER` | recorded smoke evidence says the provider failed |
+| `BLOCKED_BY_MEASUREMENT` | the smoke request completed but provider usage was unavailable |
+| `READY_FOR_AUTHORIZED_INTERCEPTOR_PILOT` | smoke passed; the matched pilot still needs its own authorization |
+
+`ASEP_LIVE_EVAL=1` alone cannot start an interceptor pilot: the live gate
+refuses every state except `READY_FOR_AUTHORIZED_INTERCEPTOR_PILOT`.
+
 ## Interceptor-specific matched evaluation
 
 `benchmarks/interceptor-pilot.toml`:
@@ -107,10 +153,13 @@ uv run python benchmarks/eval_paired.py --readiness-report --pilot benchmarks/in
 ```
 
 The readiness report for the interceptor configuration is
-`READY_FOR_AUTHORIZED_PILOT` on this host: harness version matches v2.5.1, the
-model is listed (request untested), the offline dry run passes, and all runtime
-probes pass, including offline interceptor arm separation through the sandbox.
-The only remaining readiness blocker is live authorization.
+`READY_FOR_AUTHORIZED_PROVIDER_SMOKE` on this host: harness version matches
+v2.5.1, the model is listed (request untested), the offline dry run passes, and
+all runtime probes pass, including offline interceptor arm separation through
+the sandbox. Provider compatibility is the remaining external blocker: no
+successful, separately authorized smoke has been recorded, and
+`OPENCODE_API_KEY` is not set here (Console sign-in may also authorize, but it
+is not observable offline).
 
 ## Measurement provenance
 
@@ -130,6 +179,26 @@ The report aggregates these as `interceptor_experiment.measurement` with
 filtering, retention and the post-transform recovery revalidation; recovery is
 not separately timed. Provider totals are never substituted for the harness
 metric, and a missing or contradictory total stays missing.
+
+`interceptor_experiment.effectiveness` reports baseline and treatment
+separately (provider-observed totals, accepted tasks, observed tokens per
+accepted task, requests, failed/interrupted requests, missing usage,
+optimization overhead, recovery states and latency). Per-workload comparisons
+are marked `valid` only when both arms have complete provider totals and at
+least one accepted task; otherwise they are `incomplete` with the exact
+problems. A paired bootstrap interval is reported only when matched pairs are
+complete and deep enough, and the whole section is explicitly request-boundary,
+never verified task-level consumption.
+
+Request records are written outside the model-writable workspace, read back
+from that trusted location, and persisted independently of the workspace as
+run-attributed, sanitized entries in `<artifact>.interceptor.jsonl`
+(`record_sha256`, finalization, attribution, provider-usage states and the
+whitelisted per-request records). A record that is missing, malformed,
+truncated, unattributed, duplicated, contradictory or of unknown arm
+configuration stops the interceptor schedule; it is never repaired into a
+pass. Harness stream usage stays in its own fields and is never replaced by
+request-boundary totals.
 
 ## Measurement limitations
 

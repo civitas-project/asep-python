@@ -32,6 +32,9 @@ upstream_url = "https://opencode.ai/inference/openai/v1/chat/completions"
 recovery_surface = "mcp"
 provider_id = "opencode"
 model_id = "subq-savant-1.4-free"
+# Separately authorized provider smoke evidence must exist and pass before
+# this pilot may start. The evaluator only consumes it; it never creates it.
+provider_smoke = "benchmarks/results/provider-smoke.json"
 # The experiment attributes its effect to the request interceptor alone.
 independent_tool_plugin = false
 

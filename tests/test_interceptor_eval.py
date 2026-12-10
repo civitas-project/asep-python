@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -22,13 +24,21 @@ _spec.loader.exec_module(ev)
 def _interceptor_record(**overrides: object) -> str:
     record: dict[str, object] = {
         "request_id": "asep-1",
+        "attempt_id": "1",
+        "stream": False,
         "optimized_messages": 0,
         "bypassed_messages": 0,
         "provider_usage": None,
         "status_code": 200,
+        "classification_ms": 1,
         "optimization_ms": None,
+        "upstream_latency_ms": 5,
+        "streaming_ms": None,
+        "total_ms": 7,
         "stream_outcome": "complete",
         "error": None,
+        "accounting_scope": ev.INTERCEPTOR_ACCOUNTING_SCOPE,
+        "verified_task_level_consumption": False,
     }
     record.update(overrides)
     return json.dumps(record)
@@ -147,24 +157,24 @@ def test_interceptor_arm_configuration_is_observed_not_labelled(tmp_path: Path) 
     record_path.parent.mkdir()
 
     record_path.write_text(_interceptor_record(optimization_ms=None) + "\n")
-    assert ev._interceptor_arm_configuration(tmp_path, "native", plan, record_path) == (
+    assert ev._interceptor_arm_configuration(tmp_path, "native", plan, record_path, 8765) == (
         "interceptor-observe",
         True,
     )
 
     record_path.write_text(_interceptor_record(optimization_ms=0) + "\n")
-    assert ev._interceptor_arm_configuration(tmp_path, "asep", plan, record_path) == (
+    assert ev._interceptor_arm_configuration(tmp_path, "asep", plan, record_path, 8765) == (
         "interceptor-optimize",
         True,
     )
     # An observation-only arm that actually optimized is a mismatch.
-    assert ev._interceptor_arm_configuration(tmp_path, "native", plan, record_path) == (
+    assert ev._interceptor_arm_configuration(tmp_path, "native", plan, record_path, 8765) == (
         "interceptor-observe",
         False,
     )
 
     record_path.unlink()
-    assert ev._interceptor_arm_configuration(tmp_path, "asep", plan, record_path) == (
+    assert ev._interceptor_arm_configuration(tmp_path, "asep", plan, record_path, 8765) == (
         "interceptor-optimize",
         None,
     )
@@ -196,3 +206,550 @@ def test_token_semantics_registry_is_version_specific() -> None:
     assert ev.token_semantics_doc("opencode v2.5.1") is not None
     assert ev.token_semantics_doc("opencode v9.9.9") is None
     assert ev.token_semantics_doc("") is None
+
+
+# -- V01: verified harness surface -------------------------------------------
+
+
+def _plan() -> ev.InterceptorPlan:
+    return ev.InterceptorPlan(
+        upstream_url="https://upstream.test/v1/chat/completions",
+        provider_id="opencode",
+        model_id="subq-savant-1.4-free",
+    )
+
+
+def test_interceptor_config_uses_the_verified_chat_completions_surface(tmp_path: Path) -> None:
+    plan = _plan()
+    ev._write_interceptor_config(tmp_path, plan, 8765)
+    config = json.loads((tmp_path / "opencode.json").read_text(encoding="utf-8"))
+    provider = config["providers"]["opencode"]
+    assert provider["settings"]["baseURL"] == "http://127.0.0.1:8765/v1"
+    assert (
+        provider["models"]["subq-savant-1.4-free"]["package"]
+        == "@opencode/ai/providers/openai-compatible"
+    )
+    server = config["mcp"]["servers"]["asep"]
+    assert server["type"] == "local"
+    assert server["codemode"] is False
+    assert server["cwd"] == "."
+    assert "mcp" in server["command"]
+    assert "--workspace" in server["command"]
+    assert "plugin" not in config
+
+
+def test_interceptor_arm_configuration_rejects_an_unverified_surface(tmp_path: Path) -> None:
+    plan = _plan()
+    record = tmp_path / "records.jsonl"
+    record.write_text(_interceptor_record() + "\n", encoding="utf-8")
+    ev._write_interceptor_config(tmp_path, plan, 8765)
+    assert ev._interceptor_arm_configuration(tmp_path, "native", plan, record, 8765) == (
+        "interceptor-observe",
+        True,
+    )
+    # A different effective port is a different endpoint.
+    assert ev._interceptor_arm_configuration(tmp_path, "native", plan, record, 9999) == (
+        "interceptor-observe",
+        False,
+    )
+
+    def rewrite(mutate: object) -> None:
+        config = json.loads((tmp_path / "opencode.json").read_text(encoding="utf-8"))
+        assert callable(mutate)
+        mutate(config)
+        (tmp_path / "opencode.json").write_text(json.dumps(config), encoding="utf-8")
+
+    def drop_package(config: dict[str, object]) -> None:
+        providers = config["providers"]
+        assert isinstance(providers, dict)
+        del providers["opencode"]["models"]
+
+    def add_plugin(config: dict[str, object]) -> None:
+        config["plugin"] = ["./independent-tool-plugin"]
+
+    def add_foreign_mcp(config: dict[str, object]) -> None:
+        config["mcp"]["servers"]["other"] = {"type": "local", "command": ["other"]}
+
+    for mutate in (drop_package, add_plugin, add_foreign_mcp):
+        ev._write_interceptor_config(tmp_path, plan, 8765)
+        rewrite(mutate)
+        assert ev._interceptor_arm_configuration(tmp_path, "native", plan, record, 8765) == (
+            "interceptor-observe",
+            False,
+        )
+    ev._write_interceptor_config(tmp_path, plan, 8765)
+    (tmp_path / ".opencode" / "plugins").mkdir(parents=True)
+    assert ev._interceptor_arm_configuration(tmp_path, "native", plan, record, 8765) == (
+        "interceptor-observe",
+        False,
+    )
+
+
+# -- V02: interceptor accounting gates ---------------------------------------
+
+
+def _run_record(**overrides: object) -> ev.RunRecord:
+    values: dict[str, object] = {
+        "task_id": "investigate-failure",
+        "arm": "asep",
+        "trial": 0,
+        "correct": True,
+        "total_tokens": 57,
+        "coverage_events": 1,
+        "missing_events": 0,
+        "tool_calls": 1,
+        "wall_s": 0.1,
+        "usage_complete": True,
+        "usage_state": "measured",
+        "arm_config": "interceptor-optimize",
+        "arm_config_verified": True,
+        "interceptor_record_file_present": True,
+        "interceptor_requests": 1,
+        "interceptor_provider_total": 57,
+        "interceptor_record_finalized": True,
+        "interceptor_total_ms": 7,
+        "interceptor_latency_records": 1,
+    }
+    values.update(overrides)
+    return ev.RunRecord(**values)
+
+
+def test_interceptor_gates_detect_each_missing_requirement() -> None:
+    assert ev._interceptor_gate_reason(_run_record()) == ""
+    cases = {
+        "interceptor records missing": {"interceptor_record_file_present": False},
+        "malformed interceptor records": {"interceptor_malformed_records": 1},
+        "interceptor records not finalized": {"interceptor_record_finalized": False},
+        "interceptor record provenance violated": {"interceptor_provenance_violations": 1},
+        "incomplete request attribution": {"interceptor_unattributed_requests": 1},
+        "duplicate request ids": {"interceptor_duplicate_request_ids": 1},
+        "contradictory provider usage": {"interceptor_provider_contradicted": 1},
+        "malformed provider usage": {"interceptor_provider_malformed": 1},
+        "provider usage missing": {"interceptor_provider_missing": 1},
+        "interceptor arm configuration unknown": {"arm_config_verified": None},
+    }
+    for expected, overrides in cases.items():
+        assert ev._interceptor_gate_reason(_run_record(**overrides)) == expected
+
+
+def test_interceptor_gates_stop_only_the_interceptor_experiment() -> None:
+    pilot = ev.load_pilot_config(CONFIG)
+    broken = _run_record(interceptor_provider_missing=1)
+    assert ev._rule_stop_reason([broken], pilot) == "provider usage missing"
+    # Harness-reported usage is preserved separately and never rewritten.
+    assert broken.total_tokens == 57
+    assert ev._interceptor_accounting_predicate([broken], pilot) is False
+    assert ev._interceptor_accounting_predicate([_run_record()], pilot) is True
+    # The legacy pilot has no interceptor gate and its acceptance is unchanged.
+    legacy = ev.load_pilot_config(REPO / "benchmarks" / "pilot.toml")
+    assert ev._interceptor_accounting_predicate([broken], legacy) is None
+    assert "interceptor" not in ev._rule_stop_reason([broken], legacy)
+
+
+# -- V03: matched effectiveness ---------------------------------------------
+
+
+def _measured(
+    arm: str,
+    task: str,
+    trial: int,
+    provider_total: int | None,
+    *,
+    correct: bool = True,
+    missing: int = 0,
+    optimization_ms: int = 0,
+    evidence: tuple[tuple[str, str], ...] = (),
+) -> ev.RunRecord:
+    return ev.RunRecord(
+        task_id=task,
+        arm=arm,
+        trial=trial,
+        correct=correct,
+        total_tokens=999,  # harness estimate: must never feed the interceptor metric
+        coverage_events=1,
+        missing_events=0,
+        tool_calls=1,
+        wall_s=0.1,
+        usage_complete=True,
+        arm_config=("interceptor-optimize" if arm == "asep" else "interceptor-observe"),
+        arm_config_verified=True,
+        interceptor_record_file_present=True,
+        interceptor_requests=1,
+        interceptor_provider_total=provider_total,
+        interceptor_provider_missing=missing,
+        interceptor_optimization_ms=optimization_ms,
+        interceptor_stream_outcomes={"complete": 1},
+        interceptor_total_ms=10,
+        interceptor_latency_records=1,
+        optimization_evidence=evidence,
+    )
+
+
+def test_interceptor_effectiveness_reports_both_arms_from_provider_totals() -> None:
+    plan = _plan()
+    records = []
+    for task in ("investigate-failure", "recover-evidence"):
+        for trial in range(3):
+            records.append(
+                _measured(
+                    "native",
+                    task,
+                    trial,
+                    100,
+                    evidence=(("recovery_invoked", "unknown"),),
+                )
+            )
+            records.append(
+                _measured(
+                    "asep",
+                    task,
+                    trial,
+                    80,
+                    optimization_ms=2,
+                    evidence=(("recovery_invoked", "unknown"),),
+                )
+            )
+    # One workload with missing treatment usage can never enter the comparison.
+    records.append(_measured("native", "explore-components", 0, 50))
+    records.append(_measured("asep", "explore-components", 0, None, missing=1))
+
+    effectiveness = ev._interceptor_effectiveness(records, plan, seed=7)
+    observe = effectiveness["arms"]["interceptor-observe"]
+    optimize = effectiveness["arms"]["interceptor-optimize"]
+    assert observe["provider_reported_total_observed"] == 650
+    assert optimize["provider_reported_total_observed"] is None  # one run incomplete
+    assert observe["accepted_tasks"] == 7
+    assert effectiveness["per_workload"]["investigate-failure"]["comparison"]["state"] == "valid"
+    assert effectiveness["per_workload"]["explore-components"]["comparison"]["state"] == (
+        "incomplete"
+    )
+    assert effectiveness["matched_comparison"]["valid_workloads"] == [
+        "investigate-failure",
+        "recover-evidence",
+    ]
+    assert effectiveness["matched_comparison"]["provider_total_delta"] == 120
+    assert effectiveness["matched_comparison"]["relative_reduction"] == 0.2
+    # An incomplete pair blocks the interval rather than yielding a favorable one.
+    assert effectiveness["matched_comparison"]["paired_bootstrap_ci95"] is None
+    assert effectiveness["matched_comparison"]["label"].startswith("incomplete")
+    complete = [r for r in records if r.task_id != "explore-components"]
+    ci = ev._interceptor_effectiveness(complete, plan, seed=7)["matched_comparison"][
+        "paired_bootstrap_ci95"
+    ]
+    assert ci is not None and ci[0] > 0
+    assert effectiveness["substitutions"] == {
+        "byte_reduction_used": False,
+        "harness_estimates_used": False,
+    }
+    assert optimize["recovery_activity"] == {"recovery_invoked:unknown": 6}
+    assert optimize["optimization_overhead_ms"] == 12
+    assert optimize["latency"]["mean_total_ms"] == 10
+
+
+def test_interceptor_effectiveness_never_reports_incomplete_as_valid() -> None:
+    plan = _plan()
+    records = [_measured("native", "investigate-failure", 0, 100)]
+    records.append(_measured("asep", "investigate-failure", 0, None, missing=1))
+    effectiveness = ev._interceptor_effectiveness(records, plan, seed=1)
+    assert effectiveness["matched_comparison"]["provider_total_delta"] is None
+    assert effectiveness["matched_comparison"]["paired_bootstrap_ci95"] is None
+    assert effectiveness["matched_comparison"]["label"].startswith("incomplete")
+    assert (
+        effectiveness["per_workload"]["investigate-failure"]["arms"]["interceptor-optimize"][
+            "observed_tokens_per_accepted_task"
+        ]
+        is None
+    )
+
+    # An unfinalized record is never aggregated into an arm total.
+    unfinalized = _measured("native", "investigate-failure", 1, 100)
+    unfinalized.interceptor_record_finalized = False
+    integrity = ev._interceptor_effectiveness(
+        [unfinalized, _measured("asep", "investigate-failure", 1, 80)], plan, seed=1
+    )
+    assert integrity["arms"]["interceptor-observe"]["provider_total_complete"] is False
+
+
+# -- V04: evidence integrity ------------------------------------------------
+
+
+def test_interceptor_records_preserve_provenance_and_finalization_problems(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "records.jsonl"
+    path.write_text(
+        "\n".join(
+            [
+                _interceptor_record(
+                    request_id="r1",
+                    provider_usage={
+                        "diagnosis": "contradicted",
+                        "single_count_total": None,
+                        "provenance": "provider_reported_usage",
+                    },
+                ),
+                _interceptor_record(request_id="r1", accounting_scope="task_level"),
+                _interceptor_record(request_id=None),
+                "{malformed",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    measurement = ev._read_interceptor_records(path)
+    assert measurement.record_file_present is True
+    assert measurement.requests == 3
+    assert measurement.finalized is False
+    assert measurement.duplicate_request_ids == 1
+    assert measurement.unattributed_requests == 1
+    assert measurement.provenance_violations == 1
+    assert measurement.provider_contradicted == 1
+    assert measurement.provider_missing == 2
+    assert measurement.malformed_records == 1
+    assert measurement.accounting_problems
+    sanitized = json.dumps(measurement.sanitized_records)
+    for forbidden in ('"messages"', '"content"', "authorization", "prompt"):
+        assert forbidden not in sanitized
+
+
+def test_interceptor_evidence_is_run_attributed_and_sanitized(tmp_path: Path) -> None:
+    records = tmp_path / "records.jsonl"
+    records.write_text(
+        _interceptor_record(
+            provider_usage={
+                "diagnosis": "unverified_semantics",
+                "single_count_total": 12,
+                "input_tokens": 10,
+                "output_tokens": 2,
+                "provenance": "provider_reported_usage",
+            },
+            stream_outcome="incomplete",
+            error="incomplete_stream",
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    measurement = ev._read_interceptor_records(records)
+    destination = tmp_path / "artifacts" / "pilot.json.interceptor.jsonl"
+    ev._persist_interceptor_evidence(
+        destination,
+        run_id="investigate-failure-asep-0",
+        task_id="investigate-failure",
+        arm="asep",
+        trial=0,
+        arm_config="interceptor-optimize",
+        arm_config_verified=True,
+        measurement=measurement,
+    )
+    entry = json.loads(destination.read_text(encoding="utf-8").splitlines()[0])
+    assert entry["run_id"] == "investigate-failure-asep-0"
+    assert entry["task_id"] == "investigate-failure"
+    assert entry["arm"] == "asep"
+    assert entry["trial"] == 0
+    assert entry["scope"] == ev.INTERCEPTOR_ACCOUNTING_SCOPE
+    assert entry["verified_task_level_consumption"] is False
+    assert entry["record_sha256"] == measurement.record_sha256
+    assert entry["records"][0]["stream_outcome"] == "incomplete"
+    assert entry["records"][0]["error"] == "incomplete_stream"
+    assert entry["records"][0]["provider_usage"]["single_count_total"] == 12
+    text = destination.read_text(encoding="utf-8")
+    for forbidden in ('"messages"', '"content"', "authorization", "prompt", '"tool_calls"'):
+        assert forbidden not in text
+
+
+def test_run_live_keeps_records_outside_the_workspace(tmp_path: Path, monkeypatch: object) -> None:
+    plan = _plan()
+    launched: list[list[str]] = []
+
+    class FakeProcess:
+        stderr = None
+
+        def __init__(self, command: list[str], **_kwargs: object) -> None:
+            launched.append(command)
+
+        def poll(self) -> int:
+            return 0 if launched else 1
+
+        def terminate(self) -> None:
+            return None
+
+        def wait(self, timeout: int | None = None) -> int:
+            return 0
+
+        def kill(self) -> None:
+            return None
+
+    evidence = tmp_path / "artifacts" / "run.interceptor.jsonl"
+    captured: dict[str, object] = {}
+    assert callable(monkeypatch.setattr)
+    write_config = ev._write_interceptor_config
+
+    def capture_config(workdir: Path, plan: ev.InterceptorPlan, port: int) -> None:
+        write_config(workdir, plan, port)
+        captured["config"] = json.loads((workdir / "opencode.json").read_text(encoding="utf-8"))
+
+    monkeypatch.setattr(ev, "_write_interceptor_config", capture_config)
+    monkeypatch.setattr(ev.subprocess, "Popen", FakeProcess)
+    monkeypatch.setattr(ev, "_free_loopback_port", lambda: 18765)
+    monkeypatch.setattr(ev, "_wait_loopback", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        ev.subprocess,
+        "run",
+        lambda *_args, **_kwargs: subprocess.CompletedProcess([], 0, stdout="", stderr=""),
+    )
+    monkeypatch.setattr(
+        ev,
+        "_isolation_evidence",
+        lambda: {
+            "facility": "bubblewrap",
+            "available": True,
+            "used": True,
+            "validated": True,
+            "signature": list(ev._sandbox_signature()),
+            "guarantees": {"probe": True},
+            "network": "shared",
+        },
+    )
+    record = ev.run_live(
+        ev.TASKS[0],
+        "asep",
+        0,
+        "opencode/subq-savant-1.4-free",
+        harness_version="v2.5.1",
+        interceptor=plan,
+        interceptor_evidence=evidence,
+    )
+    command = launched[0]
+    workspace = Path(command[command.index("--workspace") + 1])
+    record_path = Path(command[command.index("--record") + 1])
+    assert workspace not in record_path.parents
+    assert record.interceptor_record_file_present is False
+    entry = json.loads(evidence.read_text(encoding="utf-8").splitlines()[0])
+    assert entry["run_id"] == f"{ev.TASKS[0].task_id}-asep-0"
+    assert entry["record_file_present"] is False
+    config = captured["config"]
+    assert isinstance(config, dict)
+    assert (
+        config["providers"]["opencode"]["models"]["subq-savant-1.4-free"]["package"]
+        == ev.CHAT_COMPLETIONS_PACKAGE
+    )
+
+
+# -- V05: provider smoke acceptance -----------------------------------------
+
+
+def _smoke_payload(record_path: Path, **overrides: object) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "kind": ev.PROVIDER_SMOKE_KIND,
+        "status": "passed",
+        "provider_id": "opencode",
+        "model_id": "subq-savant-1.4-free",
+        "upstream_url": "https://opencode.ai/inference/openai/v1/chat/completions",
+        "harness_version": "opencode v2.5.1",
+        "requests": 1,
+        "stream_outcomes": {"complete": 1},
+        "provider_usage": "present",
+        "record_path": str(record_path),
+        "record_sha256": hashlib.sha256(record_path.read_bytes()).hexdigest(),
+    }
+    payload.update(overrides)
+    return payload
+
+
+def _smoke_pilot(tmp_path: Path) -> ev.PilotConfig:
+    text = CONFIG.read_text(encoding="utf-8").replace(
+        "https://opencode.ai/inference/openai/v1/chat/completions",
+        "https://opencode.ai/inference/openai/v1/chat/completions",
+    )
+    path = tmp_path / "pilot.toml"
+    path.write_text(text, encoding="utf-8")
+    return ev.load_pilot_config(path)
+
+
+def test_provider_smoke_is_required_and_never_self_authorized(tmp_path: Path) -> None:
+    pilot = _smoke_pilot(tmp_path)
+    assert ev._provider_smoke_state(pilot, root=tmp_path).state == "not-run"
+
+    smoke_path = tmp_path / pilot.interceptor.provider_smoke  # type: ignore[union-attr]
+    smoke_path.parent.mkdir(parents=True)
+    measured = tmp_path / "measured.jsonl"
+    measured.write_text(
+        _interceptor_record(
+            provider_usage={"diagnosis": "unverified_semantics", "single_count_total": 12}
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    smoke_path.write_text(json.dumps(_smoke_payload(measured)), encoding="utf-8")
+    assert ev._provider_smoke_state(pilot, root=tmp_path).state == "passed"
+
+    smoke_path.write_text(
+        json.dumps(_smoke_payload(measured, model_id="other-model")), encoding="utf-8"
+    )
+    assert ev._provider_smoke_state(pilot, root=tmp_path).state == "invalid"
+
+    # A self-declared digest that does not bind the records is rejected.
+    smoke_path.write_text(
+        json.dumps(_smoke_payload(measured, record_sha256="b" * 64)), encoding="utf-8"
+    )
+    assert ev._provider_smoke_state(pilot, root=tmp_path).state == "invalid"
+
+    smoke_path.write_text(json.dumps(_smoke_payload(measured, status="failed")), encoding="utf-8")
+    assert ev._provider_smoke_state(pilot, root=tmp_path).state == "failed"
+
+    unmeasured = tmp_path / "unmeasured.jsonl"
+    unmeasured.write_text(_interceptor_record() + "\n", encoding="utf-8")
+    smoke_path.write_text(
+        json.dumps(_smoke_payload(unmeasured, provider_usage="unavailable")), encoding="utf-8"
+    )
+    assert ev._provider_smoke_state(pilot, root=tmp_path).state == "passed-usage-unavailable"
+
+    # Claiming usage that the records do not contain is never accepted.
+    smoke_path.write_text(json.dumps(_smoke_payload(unmeasured)), encoding="utf-8")
+    assert ev._provider_smoke_state(pilot, root=tmp_path).state == "invalid"
+
+    smoke_path.write_text("{not json", encoding="utf-8")
+    assert ev._provider_smoke_state(pilot, root=tmp_path).state == "invalid"
+
+
+def test_readiness_separates_smoke_from_pilot_authorization(tmp_path: Path) -> None:
+    pilot = _smoke_pilot(tmp_path)
+
+    def readiness() -> dict[str, object]:
+        return ev.pilot_readiness(
+            pilot,
+            harness_version="opencode v2.5.1",
+            available_models=[pilot.model],
+            opencode_available=True,
+            repository_root=tmp_path,
+            dry_run=True,
+            isolation={
+                "facility": "approved-sandbox",
+                "available": True,
+                "used": True,
+                "validated": True,
+                "basis": "approved",
+            },
+        )
+
+    without_smoke = readiness()
+    assert without_smoke["pilot_state"] == ev.READY_FOR_PROVIDER_SMOKE
+    assert without_smoke["stages"]["provider_compatibility"]["state"] == "not-run"
+    assert any(
+        blocker["id"] == "provider_smoke_not_passed"
+        for blocker in without_smoke["blockers"]  # type: ignore[union-attr]
+    )
+
+    smoke_path = tmp_path / pilot.interceptor.provider_smoke  # type: ignore[union-attr]
+    smoke_path.parent.mkdir(parents=True)
+    measured = tmp_path / "measured.jsonl"
+    measured.write_text(
+        _interceptor_record(
+            provider_usage={"diagnosis": "unverified_semantics", "single_count_total": 12}
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    smoke_path.write_text(json.dumps(_smoke_payload(measured)), encoding="utf-8")
+    with_smoke = readiness()
+    assert with_smoke["pilot_state"] == ev.READY_FOR_INTERCEPTOR_PILOT
+    assert with_smoke["stages"]["provider_compatibility"]["state"] == "passed"
