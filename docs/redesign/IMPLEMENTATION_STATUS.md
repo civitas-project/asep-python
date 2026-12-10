@@ -373,3 +373,25 @@ and actual OpenCode plugin loading are verified; a model-driven callback is
 - Live command:
   `ASEP_LIVE_EVAL=1 ASEP_ACCEPT_SHARED_NETWORK=1 uv run python benchmarks/eval_paired.py --pilot benchmarks/pilot.toml`
 - AC-14 remains **EXPERIMENTAL**.
+
+## Handoff acceptance closure (2026-12-10, baseline `0347061`)
+
+The mandatory runtime probe set is explicit and enforced. Runtime evidence
+must carry the signature of the effective environment policy; plain,
+incomplete, skipped or stale evidence is rejected before execution. The
+signature includes explicitly permitted passthrough variable names, never
+their values, so credentials remain confidential.
+
+- Focused RED→GREEN: incomplete probe set and passthrough signature binding.
+  Unidentified and incomplete signed evidence are rejected at the acceptance
+  boundary.
+- Baseline remote CI: GitHub Actions `verify` run `48356865347`, success.
+  Uncommitted changes are not covered by that result.
+- Gates: locked sync 0; ruff check/format 0 (74 files); mypy strict 0
+  (16 files); **464 collected, all passed**; `pip-audit` 0; `uv build` 0.
+- Fresh readiness report: `READY_FOR_AUTHORIZED_PILOT`, runtime validated
+  (8/8), model-driven callback UNKNOWN, only blocker
+  `live_evaluation_not_authorized`.
+- No authorization was present: no live request was made and no pilot record
+  was produced.
+- AC-14 remains **EXPERIMENTAL**.

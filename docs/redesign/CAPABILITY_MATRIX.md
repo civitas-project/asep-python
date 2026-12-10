@@ -110,7 +110,10 @@ Config location (workspace): `.agents/hooks.json`.
 | Offline bridge fixture | **VERIFIED** | The installed bridge code transforms a tool result (`asep-filtered:`) and preserves the failure under a stand-in harness context. This is not plugin loading and not a model-driven callback |
 | OpenCode plugin loading | **VERIFIED** | The real harness loads the ASEP project plugin in the ASEP arm only; the native arm has none. Loading does not prove a callback ran |
 | Model-driven callback | **UNKNOWN** | Only an authorized live pilot can establish that a model turn invokes the bridge. No mock harness is counted as evidence |
-| Validation identity | BOUND | Signature includes binary, mounts, interpreter/version, harness, Bun, env allowlist and passthrough policy; runtime evidence carries its signature and stale evidence is rejected |
+| Mandatory probe set | **ENFORCED** | All eight probes are required; missing, unproven, skipped or empty evidence blocks readiness and both live paths |
+| Validation identity | BOUND | Signature includes binary, mounts, interpreter/version, harness, Bun, env allowlist and the effective passthrough names; runtime evidence carries its signature and stale or unidentified evidence is rejected |
+| Passthrough confidentiality | **NAMES ONLY** | Permitted variable names enter the signature; their values, which may be credentials, do not |
 | Skipped probes | **NEVER PASS** | A `None`/skipped runtime probe blocks readiness and both live paths as `runtime_unvalidated` |
 | Live gate parity | **ENFORCED** | Configured pilot and ad-hoc live execution use the same runtime acceptance; rejected execution never invokes the model runner |
 | Shared network | **LIMITATION, ACCEPTED EXPLICITLY** | `ASEP_ACCEPT_SHARED_NETWORK=1` is required in addition to `ASEP_LIVE_EVAL=1`; `complete=false` |
+| Remote CI (baseline `0347061`) | **SUCCESS** | GitHub Actions `verify` run `48356865347`; uncommitted changes are not covered |

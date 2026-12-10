@@ -466,3 +466,38 @@ overshoot by one run). Schedule: 3 trials × 4 tasks = 12 matched pairs /
 grant it by default, and both environment variables remain operator actions.
 
 Verdict: **READY_FOR_AUTHORIZED_PILOT**. AC-14 remains **EXPERIMENTAL**.
+
+## Handoff acceptance closure (2026-12-10, baseline `0347061`)
+
+| Aspect | Confirmed discrepancy | Fix | Regression evidence |
+|---|---|---|---|
+| Mandatory probe set | Any nonempty dict whose values were all True passed, even when mandatory probes were absent | `REQUIRED_RUNTIME_PROBES` is explicit; `_runtime_gaps()` reports missing and unproven probes; readiness and live acceptance use it | Incomplete `{"harness_version": true}`: RED (`READY_FOR_AUTHORIZED_PILOT`), GREEN (`BLOCKED_BY_ENVIRONMENT` with `runtime_unvalidated`) |
+| Evidence identity | A plain runtime dict without a policy signature was accepted | Runtime acceptance requires a signature; absent identity is rejected, and a mismatched signature is stale | Unidentified and incomplete signed evidence are rejected at the acceptance boundary |
+| Passthrough identity | The signature named the passthrough control variable, not the actual permitted variable names | Signature includes the effective passthrough names | RED: permitted name absent from signature. GREEN: changing the permitted name changes the signature |
+| Credential confidentiality | Passthrough values could be mistaken for policy identity | Only names enter the signature, never values | Secret values are absent from both signatures; the explicit sandbox env still contains the permitted value |
+
+### Verification actuals
+
+- Remote CI for the baseline commit: GitHub Actions `verify`, run
+  `48356865347`, conclusion **success**. This does not cover the uncommitted
+  changes in this section.
+- `uv sync --locked` → 0; `ruff check .` → 0; `ruff format --check .` → 0
+  (74 files); `mypy --strict src/asep` → 0 (16 files).
+- `pytest -q` → 0, **464 collected, all passed**.
+- `pip-audit` → 0; `uv build` → 0 (sdist + wheel).
+- Fresh readiness report → 0: `pilot_state=READY_FOR_AUTHORIZED_PILOT`,
+  `readiness=ready-not-authorized`, runtime **validated** (8/8 probes),
+  classification `offline_bridge_fixture=verified`,
+  `opencode_plugin_loading=verified`, `model_driven_callback=unknown`; only
+  blocker `live_evaluation_not_authorized`.
+
+### Empirical authorization
+
+`ASEP_LIVE_EVAL` and `ASEP_ACCEPT_SHARED_NETWORK` are not set in this
+environment. No live model request was made, and no pilot record was
+produced. The configured pilot remains 3 trials × 4 tasks = 12 matched pairs
+/ 24 runs, seed 20261208, with the existing 280 s per-run timeout, 36-trial
+cap, 7,200 s wall limit and 2,000,000-token soft threshold.
+
+Verdict: **READY_FOR_AUTHORIZED_PILOT**, blocked only by independent operator
+authorization. AC-14 remains **EXPERIMENTAL**.

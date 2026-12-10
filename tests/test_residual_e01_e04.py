@@ -862,12 +862,26 @@ def test_e04_isolation_evidence_is_reported_from_the_environment() -> None:
 # -- F01: readiness is enforced at execution ---------------------------------
 
 
+def _all_runtime_probes() -> dict[str, bool]:
+    return {name: True for name in ev.REQUIRED_RUNTIME_PROBES}
+
+
+def _runtime_with(**overrides: bool | None) -> dict[str, bool | None]:
+    probes: dict[str, bool | None] = dict(_all_runtime_probes())
+    probes.update(overrides)
+    return probes
+
+
 def _ready_capabilities(monkeypatch: pytest.MonkeyPatch, cfg: ev.PilotConfig) -> None:
     monkeypatch.setenv("ASEP_LIVE_EVAL", "1")
     monkeypatch.setattr(ev, "_probe_harness_version", lambda: "opencode v2.4.5")
     monkeypatch.setattr(ev, "_available_models", lambda: [cfg.model])
     monkeypatch.setattr(ev, "_isolation_evidence", _verified_isolation)
-    monkeypatch.setattr(ev, "_cached_runtime_validation", lambda signature: {"probe": True})
+    monkeypatch.setattr(
+        ev,
+        "_cached_runtime_validation",
+        lambda signature: ev.RuntimeEvidence(_all_runtime_probes(), signature=signature),
+    )
 
 
 def _unvalidated_isolation() -> dict[str, object]:
@@ -936,7 +950,13 @@ def test_f01_pilot_live_path_rejects_runtime_failure(
 ) -> None:
     cfg = ev.load_pilot_config(PILOT)
     _ready_capabilities(monkeypatch, cfg)
-    monkeypatch.setattr(ev, "_cached_runtime_validation", lambda signature: {"probe": False})
+    monkeypatch.setattr(
+        ev,
+        "_cached_runtime_validation",
+        lambda signature: ev.RuntimeEvidence(
+            _runtime_with(bridge_operation=False), signature=signature
+        ),
+    )
     _forbid_runner(monkeypatch)
     assert ev.main(["--pilot", str(PILOT)]) == 2
 
@@ -946,7 +966,11 @@ def test_f01_adhoc_live_path_requires_runtime_acceptance(
 ) -> None:
     cfg = ev.load_pilot_config(PILOT)
     _ready_capabilities(monkeypatch, cfg)
-    monkeypatch.setattr(ev, "_cached_runtime_validation", lambda signature: {"probe": False})
+    monkeypatch.setattr(
+        ev,
+        "_cached_runtime_validation",
+        lambda signature: ev.RuntimeEvidence(_runtime_with(tool_filter=False), signature=signature),
+    )
     _forbid_runner(monkeypatch)
     assert ev.main(["--model", cfg.model, "--tasks", ev.TASKS[0].task_id]) == 2
 
@@ -956,7 +980,11 @@ def test_f01_adhoc_live_path_rejects_skipped_runtime_probe(
 ) -> None:
     cfg = ev.load_pilot_config(PILOT)
     _ready_capabilities(monkeypatch, cfg)
-    monkeypatch.setattr(ev, "_cached_runtime_validation", lambda signature: {"probe": None})
+    monkeypatch.setattr(
+        ev,
+        "_cached_runtime_validation",
+        lambda signature: ev.RuntimeEvidence(_runtime_with(recovery=None), signature=signature),
+    )
     _forbid_runner(monkeypatch)
     assert ev.main(["--model", cfg.model, "--tasks", ev.TASKS[0].task_id]) == 2
 
@@ -967,14 +995,14 @@ def test_f01_adhoc_live_path_rejects_stale_runtime_evidence(
     cfg = ev.load_pilot_config(PILOT)
     _ready_capabilities(monkeypatch, cfg)
 
-    class StaleEvidence(dict):
-        signature = ("previous-execution-configuration",)
-
     requested: list[tuple[str, ...]] = []
 
-    def cached(signature: tuple[str, ...]) -> dict:
+    def cached(signature: tuple[str, ...]) -> ev.RuntimeEvidence:
         requested.append(signature)
-        return StaleEvidence(probe=True)
+        return ev.RuntimeEvidence(
+            _all_runtime_probes(),
+            signature=("previous-execution-configuration",),
+        )
 
     monkeypatch.setattr(ev, "_cached_runtime_validation", cached)
     _forbid_runner(monkeypatch)

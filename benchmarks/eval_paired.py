@@ -1078,6 +1078,30 @@ def _repository_fingerprint(root: Path) -> dict[str, Any]:
     }
 
 
+REQUIRED_RUNTIME_PROBES = frozenset(
+    {
+        "harness_version",
+        "python_runtime",
+        "asep_cli",
+        "context_delivery",
+        "tool_filter",
+        "recovery",
+        "bridge_operation",
+        "arm_separation",
+    }
+)
+
+
+def _runtime_gaps(
+    runtime: dict[str, bool | None] | None,
+) -> tuple[list[str], list[str]]:
+    """Missing mandatory probes and observed probes that are not True."""
+    probes = runtime or {}
+    missing = sorted(REQUIRED_RUNTIME_PROBES - set(probes))
+    unproven = sorted(name for name, ok in probes.items() if ok is not True)
+    return missing, unproven
+
+
 def _runtime_classification(
     runtime: dict[str, bool | None] | None,
 ) -> dict[str, str]:
@@ -1146,8 +1170,11 @@ def pilot_readiness(
         model_state = "unavailable"
     dry_state = "passed" if dry_run is True else ("failed" if dry_run is False else "not-run")
     runtime_validated: bool | None = None
+    missing_probes: list[str] = []
+    unproven_probes: list[str] = []
     if runtime is not None:
-        runtime_validated = bool(runtime) and all(v is True for v in runtime.values())
+        missing_probes, unproven_probes = _runtime_gaps(runtime)
+        runtime_validated = not missing_probes and not unproven_probes
         runtime_state = (
             "validated"
             if runtime_validated
@@ -1172,15 +1199,17 @@ def pilot_readiness(
             }
         )
     if runtime is not None and not runtime_validated:
-        unproven = ", ".join(sorted(name for name, ok in runtime.items() if ok is not True))
+        details: list[str] = []
+        if missing_probes:
+            details.append("missing: " + ", ".join(missing_probes))
+        if unproven_probes:
+            details.append("not passed: " + ", ".join(unproven_probes))
         blockers.append(
             {
                 "id": "runtime_unvalidated",
                 "external": False,
-                "detail": (
-                    "mandatory runtime probes did not all pass"
-                    + (f": {unproven}" if unproven else "")
-                ),
+                "detail": "mandatory runtime probes are incomplete"
+                + (f" ({'; '.join(details)})" if details else ""),
             }
         )
     blockers.append(
@@ -1373,16 +1402,24 @@ def _runtime_acceptance_now() -> tuple[dict[str, bool | None] | None, str]:
         return None, "runtime probes were not evaluated: bubblewrap is unavailable"
     signature = _sandbox_signature()
     runtime = _cached_runtime_validation(signature)
-    evidence_signature = getattr(runtime, "signature", signature)
+    evidence_signature = getattr(runtime, "signature", None)
+    if evidence_signature is None:
+        return (
+            {"unidentified_runtime_evidence": False},
+            "runtime evidence has no policy identity",
+        )
     if evidence_signature != signature:
         stale = dict(runtime)
         stale["stale_runtime_evidence"] = False
         return stale, "runtime evidence does not match the effective execution configuration"
-    if not runtime:
-        return runtime or {}, "mandatory runtime probes are missing"
-    unproven = sorted(name for name, ok in runtime.items() if ok is not True)
-    if unproven:
-        return runtime, "mandatory runtime probes did not all pass: " + ", ".join(unproven)
+    missing, unproven = _runtime_gaps(runtime)
+    if missing or unproven:
+        details: list[str] = []
+        if missing:
+            details.append("missing: " + ", ".join(missing))
+        if unproven:
+            details.append("not passed: " + ", ".join(unproven))
+        return runtime, "mandatory runtime probes are incomplete (" + "; ".join(details) + ")"
     return runtime, ""
 
 
@@ -1778,8 +1815,13 @@ def _sandbox_ro_binds() -> list[str]:
 
 
 def _sandbox_signature() -> tuple[str, ...]:
-    """Identity of the effective sandbox and runtime policy."""
+    """Identity of the effective sandbox and runtime policy.
+
+    Passthrough variable names are part of the policy. Their values are not:
+    they may be credentials, and the signature is persisted in evidence.
+    """
     bun = shutil.which("bun")
+    passthrough = _passthrough_env()
     return (
         "bwrap",
         shutil.which("bwrap") or "",
@@ -1793,9 +1835,9 @@ def _sandbox_signature() -> tuple[str, ...]:
         "bun",
         str(Path(bun).resolve()) if bun else "",
         "env",
-        *sorted(_sandbox_env(home=Path("/sandbox")).keys()),
+        *sorted(_sandbox_env(home=Path("/sandbox"), passthrough=passthrough).keys()),
         "passthrough",
-        SANDBOX_ENV_PASSTHROUGH,
+        *passthrough,
     )
 
 

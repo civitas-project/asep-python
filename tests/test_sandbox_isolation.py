@@ -36,6 +36,21 @@ REQUIRED_GUARANTEES = {
     "harness_runs",
 }
 
+MANDATORY_RUNTIME_PROBES = {
+    "harness_version",
+    "python_runtime",
+    "asep_cli",
+    "context_delivery",
+    "tool_filter",
+    "recovery",
+    "bridge_operation",
+    "arm_separation",
+}
+
+
+def _all_runtime_probes() -> dict[str, bool]:
+    return {name: True for name in MANDATORY_RUNTIME_PROBES}
+
 
 def _fake_bwrap(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(ev.shutil, "which", lambda name: "/usr/bin/bwrap")
@@ -55,6 +70,22 @@ def test_sandbox_env_passthrough_is_explicit(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setenv("ASEP_TEST_PROVIDER_KEY", "explicit")
     env = ev._sandbox_env(home=Path("/tmp/sandbox-home"), passthrough=["ASEP_TEST_PROVIDER_KEY"])
     assert env["ASEP_TEST_PROVIDER_KEY"] == "explicit"
+
+
+def test_sandbox_signature_binds_passthrough_names_without_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(ev.SANDBOX_ENV_PASSTHROUGH, "ASEP_TEST_PASSTHROUGH_A")
+    monkeypatch.setenv("ASEP_TEST_PASSTHROUGH_A", "secret-value-a")
+    first = ev._sandbox_signature()
+    assert "ASEP_TEST_PASSTHROUGH_A" in first
+    assert "secret-value-a" not in first
+
+    monkeypatch.setenv(ev.SANDBOX_ENV_PASSTHROUGH, "ASEP_TEST_PASSTHROUGH_B")
+    monkeypatch.setenv("ASEP_TEST_PASSTHROUGH_B", "secret-value-b")
+    second = ev._sandbox_signature()
+    assert second != first
+    assert "secret-value-b" not in second
 
 
 # -- command construction ----------------------------------------------------
@@ -303,6 +334,14 @@ def _ready_report(runtime: dict[str, bool | None]) -> dict:
     )
 
 
+def test_s07_incomplete_runtime_evidence_blocks_readiness() -> None:
+    report = _ready_report({"harness_version": True})
+    assert report["pilot_state"] == "BLOCKED_BY_ENVIRONMENT"
+    assert report["stages"]["runtime"]["state"] != "validated"
+    blocker = next(b for b in report["blockers"] if b["id"] == "runtime_unvalidated")
+    assert "missing" in blocker["detail"]
+
+
 def test_s07_runtime_probe_failure_blocks_readiness() -> None:
     report = _ready_report({"bridge_operation": False})
     assert report["pilot_state"] == "BLOCKED_BY_ENVIRONMENT"
@@ -338,6 +377,27 @@ def test_s07_runtime_evidence_classes_are_not_conflated() -> None:
     assert classification["model_driven_callback"] == "unknown"
 
 
+def test_s07_unidentified_runtime_evidence_is_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(ev, "_cached_runtime_validation", lambda signature: _all_runtime_probes())
+    evidence, detail = ev._runtime_acceptance_now()
+    assert "identity" in detail
+    assert evidence["unidentified_runtime_evidence"] is False
+
+
+def test_s07_incomplete_signed_runtime_evidence_is_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        ev,
+        "_cached_runtime_validation",
+        lambda signature: ev.RuntimeEvidence({"harness_version": True}, signature=signature),
+    )
+    _, detail = ev._runtime_acceptance_now()
+    assert "missing" in detail
+
+
 def test_s07_runtime_evidence_is_bound_to_its_policy_signature(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -360,7 +420,11 @@ def test_s07_shared_network_requires_operator_acceptance(
         "_isolation_evidence",
         lambda: {**_validated_isolation(), "network": "shared: probe"},
     )
-    monkeypatch.setattr(ev, "_cached_runtime_validation", lambda signature: {"probe": True})
+    monkeypatch.setattr(
+        ev,
+        "_cached_runtime_validation",
+        lambda signature: ev.RuntimeEvidence(_all_runtime_probes(), signature=signature),
+    )
     monkeypatch.setattr(ev, "_execute_schedule", lambda *args, **kwargs: ev.ScheduleOutcome())
     monkeypatch.setattr(ev, "_emit", lambda payload, out: None)
     assert ev.main(["--pilot", str(PILOT)]) == 2
