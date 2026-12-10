@@ -395,3 +395,26 @@ their values, so credentials remain confidential.
 - No authorization was present: no live request was made and no pilot record
   was produced.
 - AC-14 remains **EXPERIMENTAL**.
+
+## Token accounting correction (2026-12-10, baseline `a98cf5a`)
+
+The authorized pilot stopped after one accepted ASEP run because the adapter
+treated OpenCode's exclusive token components as subsets and discarded
+`cache.write`. The exact event breakdown is not recoverable; only the
+8,293-token aggregate and three measured events were preserved, and nothing
+was reconstructed from the aggregate.
+
+The adapter now maps `input` as non-cached prompt, `output` as visible output,
+and carries cache read, cache write and reasoning as separate components. The
+event total is their sum. The core `UsageEvent` contract is unchanged.
+
+- Source: OpenCode v2.4.5 `session/usage.ts` and `schema/token-usage.ts`.
+- `record()` may context-size prompt components when `contextTokens` exists;
+  `step_finish` does not expose it, so context occupancy versus consumption
+  remains UNKNOWN.
+- Future records persist a sanitized numeric breakdown, malformed usage count,
+  exact semantics detail and an explicit diagnosis state.
+- Gates: locked sync 0; ruff check/format 0 (74 files); mypy strict 0
+  (16 files); **469 collected, all passed**; `pip-audit` 0; `uv build` 0.
+- Historical pilot artifacts were not modified. No new live request was made.
+- AC-14 remains **EXPERIMENTAL**.

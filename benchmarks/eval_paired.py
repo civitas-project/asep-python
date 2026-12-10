@@ -45,6 +45,7 @@ from asep.core.evaluation import (  # noqa: E402
     UsageEvent,
     aggregate_attempts,
     evaluate_eligibility,
+    normalize_event_total,
     saving,
     tokens_per_accepted,
 )
@@ -56,37 +57,48 @@ DEFAULT_SEED = int(os.environ.get("ASEP_EVAL_SEED", "20261208"))
 # ---------------------------------------------------------------------------
 # Provider token semantics (B07.2)
 # ---------------------------------------------------------------------------
-# OpenCode step_finish events normalize provider usage through the Vercel
-# AI SDK: `input`/`output` are totals; `cache.read` is a subset of input,
-# `reasoning` is a subset of output, and `cache.write` (cache creation) is
-# likewise part of the input total. Summing breakdowns again would double
-# count, so the parser records subset semantics explicitly. Fields that are
-# present but malformed make the event unavailable (missing), never zero;
-# merely absent breakdown fields default to 0 without affecting totals.
+# OpenCode v2.4.5 reports exclusive components (packages/core/src/session/
+# usage.ts): `input` is nonCachedInputTokens, `output` is visible output,
+# and `reasoning`, `cache.read` and `cache.write` are separate. The schema's
+# total() sums every component. Comparing cache/reasoning against the
+# exclusive input/output fields is therefore invalid. Fields that are present
+# but malformed make the event unavailable (missing), never zero; merely
+# absent components default to 0.
 
 OPENCODE_TOKEN_SEMANTICS = {
-    "input_total_includes_cache": True,
-    "output_total_includes_reasoning": True,
-    "cache_write_subset_of_input": True,
+    "input_is_non_cached": True,
+    "output_is_visible_only": True,
+    "reasoning_is_separate": True,
+    "cache_read_is_separate": True,
+    "cache_write_is_separate": True,
 }
 
-# Authoritative, versioned description of what the parser claims. A version
-# string alone is not verification: the claimed subset relationships must also
+# Authoritative, versioned description of what the adapter does. A version
+# string alone is not verification: the component relationships must also
 # have been exercised by representative measured events (D04/E04).
 TOKEN_SEMANTICS_DOC: dict[str, object] = {
     "version": "v2.4.5",
     "provider": "opencode",
     "source": (
-        "opencode --format json step_finish part.tokens (AI SDK normalized usage); "
-        "validated against the pinned harness version"
+        "packages/core/src/session/usage.ts tokens() (input=nonCachedInputTokens, "
+        "output=visibleOutputTokens, reasoning/cache separate) and "
+        "packages/schema/src/token-usage.ts total() (sums every component)"
     ),
     "claims": OPENCODE_TOKEN_SEMANTICS,
-    "validated_subsets": {
-        "cache.read": "subset of the input total",
-        "reasoning": "subset of the output total",
+    "normalization": {
+        "prompt_input": "input + cache.read + cache.write",
+        "completion_output": "output + reasoning",
+        "event_total": "input + output + reasoning + cache.read + cache.write",
+    },
+    "validated_components": {
+        "cache.read": "separate prompt component",
+        "reasoning": "separate output component",
     },
     "unvalidated_claims": {
-        "cache.write": "part of the input total, not carried in UsageEvent",
+        "context_sized_prompt": (
+            "step_finish serializes context-sized prompt components when the "
+            "provider supplies contextTokens; the CLI event does not expose it"
+        ),
     },
 }
 
@@ -162,6 +174,15 @@ def validate_token_semantics(
             )
         if event.reasoning_subset_of_output and event.reasoning_tokens > event.output_tokens:
             violations.append(f"reasoning {event.reasoning_tokens} > output {event.output_tokens}")
+        normalized = normalize_event_total(event)
+        if (
+            not event.cached_subset_of_input
+            and not event.reasoning_subset_of_output
+            and event.total_tokens is not None
+            and normalized is not None
+            and event.total_tokens != normalized
+        ):
+            violations.append(f"reported total {event.total_tokens} != normalized {normalized}")
         if event.cached_input_tokens:
             cache_read += 1
         if event.reasoning_tokens:
@@ -169,9 +190,9 @@ def validate_token_semantics(
     if checked == 0:
         reasons.append("no measured provider events")
     if cache_read == 0:
-        reasons.append("cache.read subset was not exercised")
+        reasons.append("cache.read component was not observed")
     if reasoning == 0:
-        reasons.append("reasoning subset was not exercised")
+        reasons.append("reasoning component was not observed")
     return TokenSemanticsEvidence(
         harness_version=harness_version,
         documented_version=documented,
@@ -1543,6 +1564,11 @@ class RunRecord:
     interrupted: bool = False
     synthetic: bool = False
     order_index: int = 0
+    usage_breakdown: dict[str, int] = field(default_factory=dict)
+    malformed_usage_events: int = 0
+    token_semantics_detail: str = ""
+    context_sizing: str = "unknown"  # contextTokens is not exposed by step_finish
+    usage_diagnosis: str = ""  # verified | contradicted | malformed | missing | unverified
 
 
 @dataclass(frozen=True)
@@ -1551,6 +1577,7 @@ class ParsedStream:
     tool_calls: int
     final_text: str
     malformed_events: int = 0
+    malformed_usage_events: int = 0
     truncated: bool = False
 
     @property
@@ -1573,6 +1600,7 @@ def parse_opencode_stream(stdout: str, run_id: str) -> ParsedStream:
     texts: list[str] = []
     step = 0
     malformed = 0
+    malformed_usage = 0
     lines = stdout.splitlines()
     for line in lines:
         line = line.strip()
@@ -1597,6 +1625,7 @@ def parse_opencode_stream(stdout: str, run_id: str) -> ParsedStream:
             step += 1
             tokens = part.get("tokens")
             if not isinstance(tokens, dict):
+                malformed_usage += 1
                 events.append(
                     UsageEvent(
                         provider="opencode",
@@ -1610,6 +1639,7 @@ def parse_opencode_stream(stdout: str, run_id: str) -> ParsedStream:
             input_tokens = _nonneg_int(tokens.get("input"))
             output_tokens = _nonneg_int(tokens.get("output"))
             if input_tokens is None or output_tokens is None:
+                malformed_usage += 1
                 events.append(
                     UsageEvent(
                         provider="opencode",
@@ -1626,6 +1656,7 @@ def parse_opencode_stream(stdout: str, run_id: str) -> ParsedStream:
             elif isinstance(cache_raw, dict):
                 cache = cache_raw
             else:
+                malformed_usage += 1
                 events.append(
                     UsageEvent(
                         provider="opencode",
@@ -1642,6 +1673,7 @@ def parse_opencode_stream(stdout: str, run_id: str) -> ParsedStream:
             if cache_read is None or cache_write is None or reasoning is None:
                 # Present but malformed breakdown: the event is unavailable,
                 # never silently zeroed (C06).
+                malformed_usage += 1
                 events.append(
                     UsageEvent(
                         provider="opencode",
@@ -1652,11 +1684,11 @@ def parse_opencode_stream(stdout: str, run_id: str) -> ParsedStream:
                     )
                 )
                 continue
-            # Cache creation is part of the input total (see semantics
-            # table); record it as a subset breakdown rather than adding
-            # it again. core.UsageEvent has no cache-write field, so the
-            # validated subset relationship is what prevents double count.
-            _ = cache_write
+            # OpenCode reports exclusive components: `input` is the
+            # non-cached prompt, `output` is visible output, and cache and
+            # reasoning are separate. core.UsageEvent has no cache-write
+            # field, so the adapter carries it in `other_tokens`; the
+            # disjoint flags make aggregation add every component once.
             events.append(
                 UsageEvent(
                     provider="opencode",
@@ -1666,10 +1698,14 @@ def parse_opencode_stream(stdout: str, run_id: str) -> ParsedStream:
                     output_tokens=output_tokens,
                     cached_input_tokens=cache_read,
                     reasoning_tokens=reasoning,
-                    cached_subset_of_input=OPENCODE_TOKEN_SEMANTICS["input_total_includes_cache"],
-                    reasoning_subset_of_output=OPENCODE_TOKEN_SEMANTICS[
-                        "output_total_includes_reasoning"
-                    ],
+                    other_tokens=cache_write,
+                    total_tokens=input_tokens
+                    + output_tokens
+                    + cache_read
+                    + cache_write
+                    + reasoning,
+                    cached_subset_of_input=False,
+                    reasoning_subset_of_output=False,
                     provenance="measured",
                 )
             )
@@ -1680,6 +1716,7 @@ def parse_opencode_stream(stdout: str, run_id: str) -> ParsedStream:
         tool_calls=tool_calls,
         final_text=final_text,
         malformed_events=malformed,
+        malformed_usage_events=malformed_usage,
         truncated=truncated,
     )
 
@@ -2397,6 +2434,87 @@ def install_asep_arm(workdir: Path) -> None:
     (workdir / "opencode.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
 
 
+def _dedupe_usage_events(events: list[UsageEvent]) -> tuple[list[UsageEvent], int]:
+    """Mirror aggregate_attempts' keying for diagnostics, keeping the largest."""
+    best: dict[tuple[str, str, str], UsageEvent] = {}
+    duplicates = 0
+    for event in events:
+        key = (event.provider, event.request_id, event.attempt_id)
+        if key not in best:
+            best[key] = event
+            continue
+        duplicates += 1
+        if (normalize_event_total(event) or 0) > (normalize_event_total(best[key]) or 0):
+            best[key] = event
+    return list(best.values()), duplicates
+
+
+def _usage_breakdown(events: list[UsageEvent]) -> dict[str, int]:
+    """Sanitized numeric components after deduplication, never prompt text."""
+    unique, duplicates = _dedupe_usage_events(events)
+    components = {
+        "input": 0,
+        "output": 0,
+        "cache_read": 0,
+        "cache_write": 0,
+        "reasoning": 0,
+    }
+    counted = 0
+    unavailable = 0
+    for event in unique:
+        if event.provenance == "unavailable":
+            unavailable += 1
+            continue
+        counted += 1
+        components["input"] += event.input_tokens
+        components["output"] += event.output_tokens
+        components["cache_read"] += event.cached_input_tokens
+        components["cache_write"] += event.other_tokens
+        components["reasoning"] += event.reasoning_tokens
+    component_sum = sum(components.values())
+    total = sum(
+        normalize_event_total(event) or 0 for event in unique if event.provenance != "unavailable"
+    )
+    return {
+        **components,
+        "total": total,
+        # Reported-total-only events have no component attribution.
+        "unattributed": total - component_sum,
+        "events": len(unique),
+        "counted_events": counted,
+        "unavailable_events": unavailable,
+        "duplicates_removed": duplicates,
+    }
+
+
+def _usage_diagnosis(
+    *,
+    usage_state: str,
+    usage_complete: bool,
+    stream_complete: bool,
+    token_semantics_verified: bool | None,
+    malformed_usage_events: int,
+) -> str:
+    """One explicit state for the A04 distinctions, never a silent pass."""
+    if token_semantics_verified is False:
+        return "contradicted_semantics"
+    if malformed_usage_events:
+        return "malformed_usage"
+    if usage_state == "missing":
+        return "missing_usage"
+    if usage_state == "estimated":
+        return "estimated_usage"
+    if token_semantics_verified is None:
+        return "consistent_unverified"
+    if usage_complete and stream_complete:
+        return "verified_accounting"
+    return "partial_usage"
+
+
+def _token_semantics_detail(evidence: TokenSemanticsEvidence) -> str:
+    return "; ".join((*evidence.violations, *evidence.reasons))
+
+
 def _record_from_events(
     task: Task,
     arm: str,
@@ -2415,6 +2533,8 @@ def _record_from_events(
     optimization_evidence: tuple[tuple[str, str], ...] = (),
     stream_complete: bool = True,
     token_semantics_verified: bool | None = None,
+    token_semantics_detail: str = "",
+    malformed_usage_events: int = 0,
     arm_config: str = "",
     arm_config_verified: bool | None = None,
     isolated: bool | None = None,
@@ -2432,6 +2552,18 @@ def _record_from_events(
         usage_state = "estimated"
     else:
         usage_state = "measured"
+    # A complete-looking event stream is not complete usage, but a component
+    # that is legitimately zero in this run is not an accounting failure:
+    # only observed contradictions (False) block completion. Whether the
+    # component semantics were actually verified is a separate report
+    # predicate that requires exercised evidence somewhere in the sample.
+    usage_complete = (
+        usage_state == "measured"
+        and token_semantics_verified is not False
+        and agg.missing == 0
+        and counted > 0
+    )
+    stream_complete = stream_complete and not interrupted
     return RunRecord(
         task_id=task.task_id,
         arm=arm,
@@ -2445,19 +2577,9 @@ def _record_from_events(
         error=error,
         env_fingerprint=env_fingerprint,
         fixture_hash=fixture_hash,
-        # A complete-looking event stream is not complete usage, but a subset
-        # that is legitimately zero in this run is not an accounting failure:
-        # only observed contradictions (False) block completion. Whether the
-        # subset semantics were actually verified is a separate report
-        # predicate that requires exercised evidence somewhere in the sample.
-        usage_complete=(
-            usage_state == "measured"
-            and token_semantics_verified is not False
-            and agg.missing == 0
-            and counted > 0
-        ),
+        usage_complete=usage_complete,
         usage_state=usage_state,
-        stream_complete=stream_complete and not interrupted,
+        stream_complete=stream_complete,
         token_semantics_verified=token_semantics_verified,
         arm_config=arm_config,
         arm_config_verified=arm_config_verified,
@@ -2467,6 +2589,17 @@ def _record_from_events(
         instrumentation_s=round(instrumentation_s, 4),
         interrupted=interrupted,
         order_index=order_index,
+        usage_breakdown=_usage_breakdown(events),
+        malformed_usage_events=malformed_usage_events,
+        token_semantics_detail=token_semantics_detail,
+        context_sizing="unknown",
+        usage_diagnosis=_usage_diagnosis(
+            usage_state=usage_state,
+            usage_complete=usage_complete,
+            stream_complete=stream_complete,
+            token_semantics_verified=token_semantics_verified,
+            malformed_usage_events=malformed_usage_events,
+        ),
     )
 
 
@@ -2608,6 +2741,8 @@ def run_live(
                 optimization_evidence=evidence,
                 stream_complete=False,
                 token_semantics_verified=token_semantics_state(semantics),
+                token_semantics_detail=_token_semantics_detail(semantics),
+                malformed_usage_events=parsed.malformed_usage_events,
                 arm_config=arm_config,
                 arm_config_verified=arm_config_verified,
                 isolated=ready_marker.is_file(),
@@ -2649,6 +2784,8 @@ def run_live(
             optimization_evidence=evidence,
             stream_complete=parsed.complete,
             token_semantics_verified=token_semantics_state(semantics),
+            token_semantics_detail=_token_semantics_detail(semantics),
+            malformed_usage_events=parsed.malformed_usage_events,
             arm_config=arm_config,
             arm_config_verified=arm_config_verified,
             isolated=ready_marker.is_file(),
@@ -3410,14 +3547,18 @@ def build_report(
         },
         "token_semantics": {
             "parser_assumptions": OPENCODE_TOKEN_SEMANTICS,
+            "normalization": TOKEN_SEMANTICS_DOC["normalization"],
             "harness_version": harness_version,
             "documented_version": TOKEN_SEMANTICS_DOC["version"],
             "source": TOKEN_SEMANTICS_DOC["source"],
-            "validated_subsets": TOKEN_SEMANTICS_DOC["validated_subsets"],
+            "validated_components": TOKEN_SEMANTICS_DOC["validated_components"],
             "unvalidated_claims": TOKEN_SEMANTICS_DOC["unvalidated_claims"],
-            # cache.write is part of the input total by assumption but is not
-            # carried in UsageEvent: it is never claimed as verified.
-            "cache_write_accounting": "unverified",
+            "cache_write_accounting": ("normalized as a separate prompt component (other_tokens)"),
+            # step_finish serializes SessionUsage.record().tokens, which may be
+            # context-sized when contextTokens is defined. The CLI event does
+            # not expose contextTokens, so consumption versus occupancy cannot
+            # be distinguished from this stream alone.
+            "context_sizing": "unknown",
             "verified_against_harness": (
                 harness_version
                 if token_semantics is True
@@ -3427,12 +3568,13 @@ def build_report(
             ),
             "verification": _tri(token_semantics),
             "note": (
-                "opencode --format json step_finish part.tokens; input/output are "
-                "totals that include their recorded subsets. Zero cached or "
-                "reasoning tokens are valid measured usage; a subset relationship "
-                "counts as validated only once it has actually been exercised by "
-                "versioned observed events (D04/E04). Cache-write accounting is "
-                "not carried in UsageEvent and stays unverified."
+                "opencode --format json step_finish part.tokens; components are "
+                "exclusive prompt/completion counts, so the event total sums all "
+                "of them exactly once. Zero cache or reasoning components are "
+                "valid measured usage; a component relationship counts as "
+                "validated only once exercised by versioned observed events "
+                "(D04/E04). The prompt may be context-sized rather than billed; "
+                "contextTokens is not exposed by the CLI event."
             ),
         },
         "schedule": {

@@ -501,3 +501,79 @@ cap, 7,200 s wall limit and 2,000,000-token soft threshold.
 
 Verdict: **READY_FOR_AUTHORIZED_PILOT**, blocked only by independent operator
 authorization. AC-14 remains **EXPERIMENTAL**.
+
+## Token accounting correction (2026-12-10, baseline `a98cf5a`)
+
+### Original failure
+
+The OpenCode adapter treated `input` and `output` as inclusive totals and marked
+`cache.read` and `reasoning` as subsets of them. OpenCode v2.4.5 actually
+reports exclusive components. The adapter also discarded `cache.write` (`_ =
+cache_write`). An event where cache read exceeded non-cached input, or
+reasoning exceeded visible output, was therefore recorded as a semantics
+contradiction and made usage incomplete. The failed pilot's artifacts retain
+only the 8,293-token aggregate, three measured events and the aggregate flags;
+the exact event breakdown is not recoverable from the preserved report,
+records or authorized shell output. It was not reconstructed from the
+aggregate.
+
+### Corrected normalization
+
+- Prompt input = `input + cache.read + cache.write`.
+- Completion output = `output + reasoning`.
+- Event total = `input + output + reasoning + cache.read + cache.write`.
+- The adapter maps OpenCode components to the existing core fields:
+  `input_tokens=input`, `output_tokens=output`,
+  `cached_input_tokens=cache.read`, `reasoning_tokens=reasoning`,
+  `other_tokens=cache.write`, with both subset flags false.
+- `src/asep/core/evaluation.py` is unchanged. The core still supports genuine
+  subset providers, and the OpenCode adapter no longer claims subset semantics.
+
+### Source-backed semantics
+
+`packages/core/src/session/usage.ts` at v2.4.5 defines
+`tokens()` as `input=nonCachedInputTokens`, `output=visibleOutputTokens`,
+with reasoning and cache separate. `packages/schema/src/token-usage.ts`
+defines `total()` as the sum of every component. The same upstream file shows
+`record()` applies `contextSizedTokens()` when `usage.contextTokens` is
+defined. The CLI serializes the recorded message tokens, and the
+`step_finish` event does not expose `contextTokens`. Context occupancy and
+billed task consumption therefore cannot be distinguished from this event
+stream alone; the state remains UNKNOWN.
+
+### Regression evidence
+
+- Cache/reasoning/cache-write event: RED `1100`, GREEN `1490`.
+- Component table: cache-heavy, reasoning-heavy, nonzero cache write and
+  context-sized prompt all match the upstream component sum.
+- Duplicate events: aggregate and diagnostic breakdown count the event once.
+- Exclusive fields: `cache.read > input` and `reasoning > output` produce no
+  violation.
+- Missing and malformed fields remain unavailable or malformed, never zero.
+- Each future record persists a sanitized numeric breakdown, the malformed
+  usage count, the exact semantics detail and a diagnosis state
+  (`verified_accounting`, `contradicted_semantics`, `malformed_usage`,
+  `missing_usage`, `consistent_unverified` or `partial_usage`).
+
+### Gates (actuals)
+
+- `uv sync --locked` → 0; `ruff check .` → 0; `ruff format --check .` → 0
+  (74 files); `mypy --strict src/asep` → 0 (16 files).
+- `pytest -q` → 0, **469 collected, all passed**.
+- `pip-audit` → 0; `uv build` → 0 (sdist + wheel).
+
+### Remaining measurement limitations
+
+- `contextTokens` is not exposed by `step_finish`, so context-sized prompt
+  components remain UNKNOWN.
+- Usage is step-level. Retries, continuation and auxiliary requests are counted
+  only when they emit a `step_finish` event.
+- `cache.write` is carried in the adapter's `other_tokens` field because the
+  core contract has no dedicated field.
+- The failed pilot remains historical evidence only; its original breakdown
+  cannot be recovered.
+
+A new authorized pilot is not justified for AC-14 qualification while context
+sizing is unknown. It could be justified as diagnostic evidence for the
+corrected adapter, but it cannot establish complete task-level consumption
+from `step_finish` alone. AC-14 remains **EXPERIMENTAL**.

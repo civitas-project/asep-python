@@ -565,11 +565,18 @@ def test_preflight_model_listing_is_not_request_verification() -> None:
     assert model["request_verified"] is False
 
 
-def test_preflight_cache_write_accounting_is_not_claimed_verified() -> None:
+def test_preflight_token_normalization_is_source_backed() -> None:
     report = ev.build_report([], model="m", mode="live", harness_version="v2.4.5")
     semantics = report["token_semantics"]
-    assert semantics["cache_write_accounting"] == "unverified"
-    assert "cache.write" in semantics["unvalidated_claims"]
+    normalization = semantics["normalization"]
+    assert "cache.read" in normalization["prompt_input"]
+    assert "cache.write" in normalization["prompt_input"]
+    assert "reasoning" in normalization["completion_output"]
+    assert "normalized" in semantics["cache_write_accounting"]
+    # Context occupancy versus billed consumption is not distinguishable
+    # from a step_finish event, which does not expose contextTokens.
+    assert semantics["context_sizing"] == "unknown"
+    assert "context_sized_prompt" in semantics["unvalidated_claims"]
 
 
 def test_preflight_zero_cache_and_reasoning_are_valid_measured_usage() -> None:

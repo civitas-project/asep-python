@@ -41,6 +41,14 @@ def test_b07_missing_token_fields_are_missing_not_zero() -> None:
     assert agg.total_tokens == 110
 
 
+def test_b07_malformed_usage_is_counted_separately_from_malformed_stream() -> None:
+    stdout = _step({"input": "x", "output": 1}, part_id="p1")
+    parsed = ev.parse_opencode_stream(stdout + "\n", "run-1")
+    assert parsed.malformed_events == 0
+    assert parsed.malformed_usage_events == 1
+    assert parsed.complete is True
+
+
 def test_b07_no_tokens_object_is_unavailable() -> None:
     stdout = _step(None, part_id="p1") + "\n" + _step("junk", part_id="p2")
     events, _c, _t = ev.parse_opencode_events(stdout, "run-1")
@@ -50,10 +58,8 @@ def test_b07_no_tokens_object_is_unavailable() -> None:
 
 
 def test_b07_cache_and_reasoning_not_double_counted() -> None:
-    # Assumed opencode/AI-SDK semantics: cache.read is a subset of input and
-    # reasoning a subset of output. cache.write is assumed to be part of input
-    # but is not carried in UsageEvent, so it stays unverified. No subset is
-    # added to the totals.
+    # OpenCode reports exclusive components: input excludes cache, output
+    # excludes reasoning. Every component is counted exactly once.
     stdout = _step(
         {
             "input": 1000,
@@ -65,18 +71,99 @@ def test_b07_cache_and_reasoning_not_double_counted() -> None:
     )
     events, _c, _t = ev.parse_opencode_events(stdout, "run-1")
     agg = ev.aggregate_attempts(events)
-    assert agg.total_tokens == 1100
+    assert agg.total_tokens == 1490
     assert agg.coverage == 1.0
 
 
+def test_b07_component_totals_cover_cache_reasoning_and_context_sized() -> None:
+    cases = [
+        # cache-heavy: input is non-cached, so cache.read is added once
+        ({"input": 100, "output": 10, "cache": {"read": 9000, "write": 0}}, 9110),
+        # reasoning-heavy: output is visible output, reasoning is separate
+        ({"input": 100, "output": 10, "reasoning": 900}, 1010),
+        # nonzero cache write is preserved instead of being dropped
+        ({"input": 100, "output": 10, "cache": {"read": 0, "write": 500}}, 610),
+        # context-sized prompt from the pinned upstream example: the
+        # components sum correctly even when they describe context occupancy
+        (
+            {
+                "input": 200000,
+                "output": 1000,
+                "reasoning": 0,
+                "cache": {"read": 50000, "write": 0},
+            },
+            251000,
+        ),
+    ]
+    for index, (tokens, expected) in enumerate(cases):
+        stdout = _step(tokens, part_id=f"case-{index}")
+        events, _c, _t = ev.parse_opencode_events(stdout, "run-1")
+        assert ev.aggregate_attempts(events).total_tokens == expected
+
+
 def test_b07_duplicate_provider_events_deduplicated() -> None:
-    line = _step({"input": 100, "output": 10}, part_id="dup")
+    line = _step(
+        {"input": 100, "output": 10, "cache": {"read": 50, "write": 5}},
+        part_id="dup",
+    )
     stdout = "\n".join([line, line, line])
     events, _c, _t = ev.parse_opencode_events(stdout, "run-1")
     agg = ev.aggregate_attempts(events)
     assert agg.counted == 1
-    assert agg.total_tokens == 110
+    assert agg.total_tokens == 165
     assert agg.duplicates_removed == 2
+    breakdown = ev._usage_breakdown(events)
+    assert breakdown["cache_read"] == 50
+    assert breakdown["cache_write"] == 5
+    assert breakdown["events"] == 1
+    assert breakdown["duplicates_removed"] == 2
+
+
+def test_b07_record_persists_sanitized_breakdown_and_semantics_detail() -> None:
+    event = ev.UsageEvent(
+        provider="opencode",
+        request_id="r1",
+        attempt_id="run",
+        input_tokens=10,
+        output_tokens=5,
+        cached_input_tokens=4,
+        reasoning_tokens=2,
+        other_tokens=3,
+        total_tokens=24,
+        cached_subset_of_input=False,
+        reasoning_subset_of_output=False,
+    )
+    result = ev._record_from_events(
+        ev.TASKS[0],
+        "native",
+        0,
+        events=[event],
+        tool_calls=1,
+        correct=True,
+        wall_s=1.0,
+        error="",
+        env_fingerprint="fp",
+        fixture_hash="fx",
+        order_index=0,
+        token_semantics_verified=False,
+        token_semantics_detail="reported total mismatch",
+    )
+    assert result.usage_breakdown == {
+        "input": 10,
+        "output": 5,
+        "cache_read": 4,
+        "cache_write": 3,
+        "reasoning": 2,
+        "total": 24,
+        "unattributed": 0,
+        "events": 1,
+        "counted_events": 1,
+        "unavailable_events": 0,
+        "duplicates_removed": 0,
+    }
+    assert result.token_semantics_detail == "reported total mismatch"
+    assert result.usage_diagnosis == "contradicted_semantics"
+    assert result.context_sizing == "unknown"
 
 
 def _record(

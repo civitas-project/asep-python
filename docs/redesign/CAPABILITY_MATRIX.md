@@ -73,7 +73,7 @@ Config location (workspace): `.agents/hooks.json`.
 | Oracle independence from the model's writable scope | fixture-verified | `tests/test_residual_c05_c06.py`: authoritative fixture snapshot outside the task dir; unexpected fixture modification is an integrity failure |
 | Execution isolation | **VALIDATED (bubblewrap)** | Offline probes through the same invocation as live runs validate: host home and host `/tmp` hidden (oracle fixtures live outside the sandbox), host mounts read-only, workspace writable, env allowlisted, pid namespace isolated, pinned harness executes (`tests/test_sandbox_isolation.py`). Network egress remains **shared**: bubblewrap alone cannot filter it and no egress proxy is approved |
 | Live execution gate | **enforced** | Reporting and execution share one readiness policy; an unvalidated environment, a failed offline validation or missing operator authorization refuses execution before the model runner is invoked (`tests/test_residual_e01_e04.py` F01) |
-| Provider token semantics | recorded per report | `token_semantics` in the JSON report names the harness version and the validated subset relationships; contradictions abort, unexercised subsets stay UNKNOWN, cache-write accounting is unverified |
+| Provider token semantics | normalized at adapter | OpenCode v2.4.5 reports exclusive components: prompt = input + cache.read + cache.write, completion = output + reasoning. `cache.write` is carried as `other_tokens`; contradictions abort, unexercised components stay UNKNOWN, context-sized prompt tokens remain UNKNOWN |
 | Empirical token savings | **EXPERIMENTAL** | No authorized live multi-trial evaluation; isolation is validated but authorization is missing; AC-14 cannot qualify |
 
 ## Qualification-readiness evidence (D01–D05)
@@ -83,10 +83,11 @@ Config location (workspace): `.agents/hooks.json`.
 | Generation-consistent retrieval | established | Snapshot, FTS coverage validation and MATCH share one read transaction; a mismatch uses exhaustive authorized retrieval instead of silently omitting candidates |
 | Recoverable blob reclamation | established | Durable pending queue + bounded reconciliation; interruption/restart, repeated purge and concurrent retain are tested |
 | Uncertainty estimates the primary objective | established | Stratified paired bootstrap of attributable tokens / accepted tasks; mean per-pair saving is descriptive only |
-| Provider token semantics | evidence-gated | Validated only from a known harness version and exercised subset fields; otherwise totals stay unavailable |
+| Provider token semantics | evidence-gated | Versioned exclusive-component normalization; a component relationship is verified only when exercised. Context occupancy versus billed consumption remains UNKNOWN because `step_finish` does not expose `contextTokens` |
 | Execution isolation | **VALIDATED (bubblewrap), network shared** | Operator-approved bubblewrap 0.13.1; probes pass for host-file/credential hiding, read-only host, writable workspace, env allowlist, pid isolation and harness execution. Egress filtering is unavailable without an approved proxy |
-| Empirical pilot | **READY_FOR_AUTHORIZED_PILOT** | `benchmarks/pilot.toml` validated, offline dry run passed, isolation validated; live evaluation still requires `ASEP_LIVE_EVAL=1` |
-| Live measurements | **UNAVAILABLE** | No authorized live run exists; nothing is qualified from a dry run |
+| Empirical pilot | **READY_FOR_AUTHORIZED_PILOT** | `benchmarks/pilot.toml` validated, offline dry run passed, isolation validated; live evaluation still requires `ASEP_LIVE_EVAL=1` and `ASEP_ACCEPT_SHARED_NETWORK=1` |
+| Authorized pilot attempt | **BLOCKED** | One ASEP run completed correctly with 8,293 partial tokens and 3 measured events; the schedule stopped on `accounting unavailable`. No native run or matched pair exists, so no comparison or interval can be computed |
+| Live measurements | **PARTIAL, NOT COMPARABLE** | The single run is historical evidence only; nothing is qualified from it |
 | Empirical token savings | **EXPERIMENTAL** | AC-14 cannot qualify without authorized, isolated, complete-accounting evidence |
 
 ## Sandbox integration closure (S02–S05)

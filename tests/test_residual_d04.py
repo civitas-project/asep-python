@@ -100,7 +100,9 @@ def test_d04_timeout_bytes_output_is_preserved(tmp_path: Path, monkeypatch) -> N
     assert result.interrupted is True
     assert result.stream_complete is False
     assert result.usage_complete is False
-    assert result.total_tokens == 37  # input+output from the observed event
+    # Every exclusive component is preserved: input 30 + output 7 +
+    # reasoning 2 + cache.read 5 + cache.write 0.
+    assert result.total_tokens == 44
     assert result.coverage_events == 1
 
 
@@ -175,6 +177,50 @@ def test_d04_token_semantics_need_version_and_exercised_evidence() -> None:
     assert (
         ev.validate_token_semantics(violating, str(ev.TOKEN_SEMANTICS_DOC["version"])).verified
         is False
+    )
+
+
+def test_d04_exclusive_components_are_not_subset_violations() -> None:
+    line = json.dumps(
+        {
+            "type": "step_finish",
+            "sessionID": "ses_x",
+            "part": {
+                "id": "p1",
+                "tokens": {
+                    "input": 3,
+                    "output": 1,
+                    "reasoning": 2,
+                    "cache": {"read": 4, "write": 5},
+                },
+            },
+        }
+    )
+    parsed = ev.parse_opencode_stream(line + "\n", "run-1")
+    evidence = ev.validate_token_semantics(parsed.events, str(ev.TOKEN_SEMANTICS_DOC["version"]))
+    # cache.read exceeds input and reasoning exceeds output, which is valid
+    # for exclusive fields and must not be reported as a contradiction.
+    assert evidence.violations == ()
+    assert evidence.verified is True
+
+
+def test_d04_usage_diagnosis_distinguishes_measurement_states() -> None:
+    base = {
+        "usage_state": "measured",
+        "usage_complete": True,
+        "stream_complete": True,
+        "token_semantics_verified": True,
+        "malformed_usage_events": 0,
+    }
+    assert ev._usage_diagnosis(**base) == "verified_accounting"
+    assert (
+        ev._usage_diagnosis(**{**base, "token_semantics_verified": False})
+        == "contradicted_semantics"
+    )
+    assert ev._usage_diagnosis(**{**base, "malformed_usage_events": 1}) == "malformed_usage"
+    assert ev._usage_diagnosis(**{**base, "usage_state": "missing"}) == "missing_usage"
+    assert (
+        ev._usage_diagnosis(**{**base, "token_semantics_verified": None}) == "consistent_unverified"
     )
 
 
