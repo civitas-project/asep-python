@@ -134,6 +134,29 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("mcp", help="run the MCP stdio server for a workspace")
     _add_workspace(p)
 
+    p = sub.add_parser(
+        "intercept", help="run the optional local OpenAI-compatible request interceptor"
+    )
+    _add_workspace(p)
+    p.add_argument(
+        "--upstream",
+        required=True,
+        help="authorized upstream chat-completions URL (the only forwarding target)",
+    )
+    p.add_argument("--host", default="127.0.0.1", help="local bind address")
+    p.add_argument("--port", type=int, default=8765)
+    p.add_argument(
+        "--optimize",
+        action="store_true",
+        help="enable the existing tool-output reduction (requires recovery in --workspace)",
+    )
+    p.add_argument(
+        "--record",
+        default=None,
+        help="append capability-aware measurement records (JSONL, no content or credentials)",
+    )
+    p.add_argument("--timeout", type=float, default=60.0, help="upstream timeout seconds")
+
     # internal bridge transports (not public model tools)
     p = sub.add_parser("filter-output", help=argparse.SUPPRESS)
     _add_workspace(p)
@@ -375,6 +398,26 @@ def _cmd_hook(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_intercept(args: argparse.Namespace) -> int:
+    from asep.interceptor import InterceptorConfig, run_interceptor
+
+    try:
+        config = InterceptorConfig(
+            upstream_url=args.upstream,
+            host=args.host,
+            port=args.port,
+            workspace=Path(args.workspace),
+            optimize=args.optimize,
+            record_path=Path(args.record) if args.record else None,
+            timeout_seconds=args.timeout,
+        )
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    run_interceptor(config)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -404,6 +447,8 @@ def main(argv: list[str] | None = None) -> int:
 
             run_server(Path(args.workspace))
             return 0
+        if args.command == "intercept":
+            return _cmd_intercept(args)
         if args.command == "filter-output":
             return _cmd_filter_output(args)
         if args.command == "checkpoint-text":

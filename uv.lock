@@ -36,7 +36,10 @@ name = "asep"
 version = "1.0.0"
 source = { editable = "." }
 dependencies = [
+    { name = "httpx2" },
     { name = "mcp" },
+    { name = "starlette" },
+    { name = "uvicorn" },
 ]
 
 [package.dev-dependencies]
@@ -52,7 +55,12 @@ dev = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "mcp", specifier = ">=2.0,<3" }]
+requires-dist = [
+    { name = "httpx2", specifier = ">=2.18,<3" },
+    { name = "mcp", specifier = ">=2.0,<3" },
+    { name = "starlette", specifier = ">=1.10,<2" },
+    { name = "uvicorn", specifier = ">=0.56,<1" },
+]
 
 [package.metadata.requires-dev]
 dev = [

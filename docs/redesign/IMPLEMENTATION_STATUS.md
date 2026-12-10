@@ -418,3 +418,43 @@ event total is their sum. The core `UsageEvent` contract is unchanged.
   (16 files); **469 collected, all passed**; `pip-audit` 0; `uv build` 0.
 - Historical pilot artifacts were not modified. No new live request was made.
 - AC-14 remains **EXPERIMENTAL**.
+
+## Request interception transition (2026-12-10, baseline `a98cf5a`)
+
+The approved architecture now records two interception surfaces: the existing
+tool interceptor and an optional, explicitly configured local request
+interceptor for OpenAI-compatible Chat Completions (`ARCHITECTURE.md` §7.4).
+The request surface reuses the existing core; it is not a model router,
+credential manager, replacement harness, provider fallback system, mandatory
+daemon or general-purpose proxy.
+
+Implementation: `src/asep/interceptor.py` (ASGI/HTTP adapter),
+`src/asep/core/interception.py` (pure classification, protected-information
+policy, integrity verification), `src/asep/core/measurement.py`
+(capability-aware measurement classes), `asep intercept` CLI.
+
+Functional acceptance (fixture, mock upstream; no live model call):
+
+| ID | Status | Evidence |
+|---|---|---|
+| F-I01 | PASS (fixture) | fixed upstream; status/streaming preserved; unrelated paths rejected; no redirects or retries |
+| F-I02 | PASS | protected roles/fields/tool identity compared; independent integrity check before send |
+| F-I03 | PASS | reduced tool output recovered byte-exactly from the retained blob |
+| F-I04 | PASS | deterministic filter decisions; no model call |
+| F-I05 | PASS | unknown/malformed/small/unsupported/uncertain input preserved byte-for-byte |
+| F-I06 | PASS | credentials forwarded opaquely; measurement records contain no header values |
+| F-I07 | PASS | existing adapters untouched; shared idempotence marker prevents double transformation |
+
+Local efficiency: exact request/response byte counts and documented bytes/4
+estimates are recorded; transformation overhead is part of the existing net
+benefit gate; no transform when savings are not positive. These are local
+estimates, not savings evidence.
+
+- Gates: locked sync 0; ruff check/format 0 (79 files); mypy strict 0
+  (19 source files); **498 collected, all passed**; `pip-audit` 0
+  (`asep` is local-only); `uv build` 0; offline runner estimates only.
+- Live harness compatibility is UNKNOWN: no harness configuration was changed
+  and no live request was authorized.
+- AC-14 remains **EXPERIMENTAL**. Provider usage observed by the interceptor
+  is not verified complete task-level consumption.
+- Historical pilot artifacts were not modified. No commit or push.

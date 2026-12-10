@@ -1,0 +1,545 @@
+"""Request-interceptor behavior at the ASGI boundary with a mock upstream."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
+from pathlib import Path
+from typing import Any
+
+import httpx2
+import pytest
+
+from asep.application import AsepService
+from asep.core.optimization import MARKER
+from asep.interceptor import CHAT_COMPLETION_PATHS, InterceptorConfig, RequestInterceptor
+
+Handler = Callable[[httpx2.Request], httpx2.Response | Awaitable[httpx2.Response]]
+FakeMessage = dict[str, Any]
+
+
+# -- fixtures and helpers ----------------------------------------------------
+def _pytest_output() -> str:
+    lines = [
+        "============================= test session starts ==============================",
+        "platform linux -- Python 3.12.0, pytest-8.0.0, pluggy-1.5.0",
+        "rootdir: /workspace",
+        "collected 61 items",
+        "",
+    ]
+    lines += [f"tests/test_mod_{i}.py {'....' * 10} [ 10%]" for i in range(12)]
+    lines += [
+        "",
+        "=================================== FAILURES ===================================",
+        "_____________________________ test_b_failure ______________________________",
+        "    def test_b_failure():",
+        ">       assert compute() == 42",
+        "E       AssertionError: expected 42, got 41",
+        "",
+        "tests/test_b.py:12: AssertionError",
+        "========================= 1 failed, 60 passed in 1.23s =========================",
+        "exit code: 1",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _request_payload(tool_content: str) -> dict[str, Any]:
+    return {
+        "model": "test-model",
+        "temperature": 0.2,
+        "metadata": {"trace": "keep-me"},
+        "tools": [
+            {
+                "type": "function",
+                "function": {"name": "shell", "parameters": {"type": "object"}},
+            }
+        ],
+        "messages": [
+            {"role": "system", "content": "You are a test agent."},
+            {"role": "user", "content": "Run the tests."},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "shell",
+                            "arguments": json.dumps({"command": "pytest -v"}),
+                        },
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "name": "shell", "content": tool_content},
+            {"role": "tool", "tool_call_id": "call_2", "content": [{"type": "text", "text": "x"}]},
+            {"role": "tool", "tool_call_id": "call_3", "content": "plain output without status\n"},
+        ],
+    }
+
+
+def _completion_body() -> bytes:
+    return json.dumps(
+        {
+            "id": "chatcmpl-1",
+            "object": "chat.completion",
+            "choices": [{"message": {"role": "assistant", "content": "done"}}],
+            "usage": {
+                "prompt_tokens": 100,
+                "completion_tokens": 10,
+                "total_tokens": 110,
+                "prompt_tokens_details": {"cached_tokens": 40},
+            },
+        }
+    ).encode("utf-8")
+
+
+def _app(
+    workspace: Path,
+    handler: Handler,
+    *,
+    optimize: bool = False,
+    record: bool = True,
+) -> tuple[Any, Path | None]:
+    record_path = workspace / "records.jsonl" if record else None
+    config = InterceptorConfig(
+        upstream_url="https://upstream.test/v1/chat/completions",
+        workspace=workspace,
+        optimize=optimize,
+        record_path=record_path,
+    )
+    return RequestInterceptor(config, transport=httpx2.MockTransport(handler)).app(), record_path
+
+
+def _records(path: Path | None) -> list[dict[str, Any]]:
+    assert path is not None
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+async def _post(
+    app: Any,
+    content: bytes,
+    *,
+    headers: dict[str, str] | None = None,
+    stream: bool = False,
+) -> tuple[int, dict[str, str], bytes]:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(
+        transport=transport, base_url="http://interceptor.test"
+    ) as client:
+        request_headers = {"content-type": "application/json", **(headers or {})}
+        if stream:
+            async with client.stream(
+                "POST", "/v1/chat/completions", content=content, headers=request_headers
+            ) as response:
+                body = b"".join([chunk async for chunk in response.aiter_bytes()])
+                return response.status_code, dict(response.headers), body
+        response = await client.post(
+            "/v1/chat/completions", content=content, headers=request_headers
+        )
+        return response.status_code, dict(response.headers), response.content
+
+
+def _run(coro: Coroutine[Any, Any, Any]) -> Any:
+    return asyncio.run(coro)
+
+
+def _capturing_handler(
+    captured: list[httpx2.Request],
+) -> Handler:
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        captured.append(request)
+        return httpx2.Response(
+            200,
+            headers={"content-type": "application/json"},
+            content=_completion_body(),
+        )
+
+    return handler
+
+
+# -- configuration -----------------------------------------------------------
+def test_config_requires_authorized_upstream_and_workspace(tmp_path: Path) -> None:
+    assert InterceptorConfig(upstream_url="https://upstream.test/v1").host == "127.0.0.1"
+    for bad in ("ftp://upstream.test/v1", "https://user:pass@upstream.test/v1"):
+        with pytest.raises(ValueError):
+            InterceptorConfig(upstream_url=bad)
+    with pytest.raises(ValueError):
+        InterceptorConfig(upstream_url="https://upstream.test/v1?x=1")
+    with pytest.raises(ValueError):
+        InterceptorConfig(upstream_url="https://upstream.test/v1", optimize=True)
+    with pytest.raises(ValueError):
+        InterceptorConfig(
+            upstream_url="https://upstream.test/v1",
+            workspace=tmp_path / "missing",
+            optimize=True,
+        )
+
+
+def test_only_chat_completion_paths_are_forwarded(tmp_path: Path) -> None:
+    captured: list[httpx2.Request] = []
+    app, _ = _app(tmp_path, _capturing_handler(captured))
+    status, _, _ = _run(_post(app, b"{}", headers={}))
+    assert status == 200
+    assert len(captured) == 1
+    transport = httpx2.ASGITransport(app=app)
+    path = "/v1/models"
+    assert path not in CHAT_COMPLETION_PATHS
+
+    async def probe() -> int:
+        async with httpx2.AsyncClient(
+            transport=transport, base_url="http://interceptor.test"
+        ) as client:
+            response = await client.post(path, content=b"{}")
+            return response.status_code
+
+    assert _run(probe()) == 404
+    assert len(captured) == 1  # unrelated path never reached the upstream
+
+
+# -- transparent forwarding --------------------------------------------------
+def test_disabled_interceptor_forwards_exact_bytes_and_preserves_headers(
+    tmp_path: Path,
+) -> None:
+    captured: list[httpx2.Request] = []
+    app, _ = _app(tmp_path, _capturing_handler(captured))
+    payload = _request_payload(_pytest_output())
+    raw = json.dumps(payload).encode("utf-8")
+    status, headers, body = _run(
+        _post(
+            app,
+            raw,
+            headers={"authorization": "Bearer secret-value", "x-request-id": "req-1"},
+        )
+    )
+    assert status == 200
+    assert body == _completion_body()
+    assert headers["content-type"].startswith("application/json")
+    forwarded = captured[0]
+    assert forwarded.content == raw  # byte-for-byte, no parsing round-trip
+    assert forwarded.headers["authorization"] == "Bearer secret-value"
+    assert str(forwarded.url) == "https://upstream.test/v1/chat/completions"
+
+    records = _records(tmp_path / "records.jsonl")
+    assert len(records) == 1
+    record = records[0]
+    assert record["optimized_messages"] == 0
+    assert record["request_bytes"] == len(raw)
+    assert record["original_request_bytes"] == len(raw)
+    assert record["request_bytes_reduction"] == 0
+    assert record["response_bytes"] == len(_completion_body())
+    assert record["provider_usage"]["single_count_total"] == 110
+    assert record["verified_task_level_consumption"] is False
+    assert "secret-value" not in (tmp_path / "records.jsonl").read_text()
+    assert "You are a test agent." not in (tmp_path / "records.jsonl").read_text()
+
+
+def test_upstream_error_is_propagated_without_retry(tmp_path: Path) -> None:
+    calls = 0
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        nonlocal calls
+        calls += 1
+        return httpx2.Response(
+            429,
+            headers={"retry-after": "7", "content-type": "application/json"},
+            content=b'{"error": {"message": "rate limited"}}',
+        )
+
+    app, _ = _app(tmp_path, handler)
+    status, headers, body = _run(_post(app, b'{"model":"m","messages":[]}'))
+    assert status == 429
+    assert headers["retry-after"] == "7"
+    assert body == b'{"error": {"message": "rate limited"}}'
+    assert calls == 1
+    record = _records(tmp_path / "records.jsonl")[0]
+    assert record["status_code"] == 429
+    assert record["provider_usage"] is None
+
+
+def test_connect_failure_maps_to_openai_error_envelope(tmp_path: Path) -> None:
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ConnectError("refused")
+
+    app, _ = _app(tmp_path, handler)
+    status, _, body = _run(_post(app, b'{"model":"m","messages":[]}'))
+    assert status == 502
+    parsed = json.loads(body)
+    assert parsed["error"]["type"] == "upstream_error"
+    record = _records(tmp_path / "records.jsonl")[0]
+    assert record["error"] == "ConnectError"
+    assert record["provider_usage"] is None
+
+
+def test_malformed_json_is_forwarded_unchanged(tmp_path: Path) -> None:
+    captured: list[httpx2.Request] = []
+    app, _ = _app(tmp_path, _capturing_handler(captured), optimize=True)
+    raw = b'{"model": "m", "messages": [}'
+    status, _, _ = _run(_post(app, raw))
+    assert status == 200
+    assert captured[0].content == raw
+
+
+def test_oversized_request_is_rejected_without_forwarding(tmp_path: Path) -> None:
+    captured: list[httpx2.Request] = []
+    config = InterceptorConfig(
+        upstream_url="https://upstream.test/v1/chat/completions",
+        max_request_bytes=8,
+    )
+    app = RequestInterceptor(
+        config, transport=httpx2.MockTransport(_capturing_handler(captured))
+    ).app()
+    status, _, body = _run(_post(app, b'{"model": "too large"}'))
+    assert status == 413
+    assert captured == []
+    assert json.loads(body)["error"]["code"] == "request_too_large"
+
+
+# -- streaming ---------------------------------------------------------------
+def test_streaming_is_relayed_unchanged_and_usage_is_observed(tmp_path: Path) -> None:
+    chunks = [
+        b'data: {"id":"1","choices":[{"delta":{"content":"He"}}]}\n\n',
+        b'data: {"id":"1","choices":[{"delta":{"content":"llo"}}]}\n\n',
+        b'data: {"id":"1","choices":[],"usage":{"prompt_tokens":12,'
+        b'"completion_tokens":3,"total_tokens":15}}\n\n',
+        b"data: [DONE]\n\n",
+    ]
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        async def body() -> AsyncIterator[bytes]:
+            for chunk in chunks:
+                yield chunk
+
+        return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=body())
+
+    app, _ = _app(tmp_path, handler)
+    payload = json.dumps({"model": "m", "stream": True, "messages": []}).encode()
+    status, headers, body = _run(_post(app, payload, stream=True))
+    assert status == 200
+    assert headers["content-type"].startswith("text/event-stream")
+    assert body == b"".join(chunks)
+    record = _records(tmp_path / "records.jsonl")[0]
+    assert record["stream"] is True
+    assert record["response_bytes"] == len(body)
+    assert record["provider_usage"]["input_tokens"] == 12
+    assert record["provider_usage"]["output_tokens"] == 3
+    assert record["provider_usage"]["single_count_total"] == 15
+
+
+def test_streaming_error_status_is_relayed_as_ordinary_response(tmp_path: Path) -> None:
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            500, headers={"content-type": "application/json"}, content=b'{"error":"boom"}'
+        )
+
+    app, _ = _app(tmp_path, handler)
+    payload = json.dumps({"model": "m", "stream": True, "messages": []}).encode()
+    status, _, body = _run(_post(app, payload, stream=True))
+    assert status == 500
+    assert body == b'{"error":"boom"}'
+
+
+def test_midstream_upstream_error_is_recorded_and_truncates_honestly(tmp_path: Path) -> None:
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        async def body() -> AsyncIterator[bytes]:
+            yield b'data: {"id":"1"}\n\n'
+            raise httpx2.ReadError("upstream reset")
+
+        return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=body())
+
+    app, _ = _app(tmp_path, handler)
+    payload = json.dumps({"model": "m", "stream": True, "messages": []}).encode()
+    status, _, body = _run(_post(app, payload, stream=True))
+    assert status == 200
+    assert body == b'data: {"id":"1"}\n\n'
+    record = _records(tmp_path / "records.jsonl")[0]
+    assert record["error"] == "ReadError"
+
+
+# -- cancellation ------------------------------------------------------------
+def test_client_disconnect_cancels_upstream(tmp_path: Path) -> None:
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+    sent: list[FakeMessage] = []
+    body_sent = False
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        started.set()
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        return httpx2.Response(200, content=b"{}")
+
+    app, _ = _app(tmp_path, handler)
+    body = b'{"model":"m","messages":[]}'
+
+    async def receive() -> FakeMessage:
+        nonlocal body_sent
+        if not body_sent:
+            body_sent = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        await started.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: FakeMessage) -> None:
+        sent.append(message)
+
+    async def call() -> None:
+        scope: FakeMessage = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.4"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/v1/chat/completions",
+            "raw_path": b"/v1/chat/completions",
+            "query_string": b"",
+            "root_path": "",
+            "headers": [
+                (b"host", b"interceptor.test"),
+                (b"content-type", b"application/json"),
+            ],
+            "client": ("127.0.0.1", 1234),
+            "server": ("127.0.0.1", 8765),
+        }
+        await app(scope, receive, send)
+
+    _run(call())
+    assert sent[0]["status"] == 499
+    assert cancelled.is_set()
+    record = _records(tmp_path / "records.jsonl")[0]
+    assert record["error"] == "client_disconnected"
+
+
+# -- optimization ------------------------------------------------------------
+def test_optimization_reuses_filter_and_exact_recovery(tmp_path: Path) -> None:
+    captured: list[httpx2.Request] = []
+    app, record_path = _app(tmp_path, _capturing_handler(captured), optimize=True)
+    tool_content = _pytest_output()
+    payload = _request_payload(tool_content)
+    raw = json.dumps(payload).encode()
+    status, _, _ = _run(
+        _post(
+            app,
+            raw,
+            headers={"authorization": "Bearer secret-value", "x-request-id": "req-1"},
+        )
+    )
+    assert status == 200
+    forwarded = json.loads(captured[0].content)
+    messages = forwarded["messages"]
+    assert messages[0] == payload["messages"][0]
+    assert messages[1] == payload["messages"][1]
+    assert messages[2] == payload["messages"][2]
+    assert messages[4] == payload["messages"][4]  # non-text tool content untouched
+    assert forwarded["tools"] == payload["tools"]
+    assert forwarded["metadata"] == payload["metadata"]
+    assert forwarded["temperature"] == payload["temperature"]
+    optimized = messages[3]
+    assert optimized["tool_call_id"] == "call_1"
+    assert optimized["name"] == "shell"
+    assert optimized["content"].startswith(MARKER)
+
+    match = re.search(r"blob:([0-9a-f]{64})", optimized["content"])
+    assert match is not None
+    recovered = AsepService(tmp_path).recover(f"blob:{match.group(1)}")
+    assert recovered.status == "ok"
+    assert recovered.text == tool_content
+
+    record = _records(record_path)[0]
+    assert record_path is not None
+    assert record["optimized_messages"] == 1
+    assert record["bypassed_messages"] >= 1
+    assert record["request_bytes"] == len(captured[0].content)
+    assert record["original_request_bytes"] == len(raw)
+    assert record["request_bytes_reduction"] == len(raw) - len(captured[0].content)
+    assert record["request_bytes_reduction"] > 0
+    assert record["request_token_estimate_reduction"] > 0
+    assert record["provider_usage"]["single_count_total"] == 110
+    assert "secret-value" not in record_path.read_text()
+
+
+def test_second_pass_never_double_transforms(tmp_path: Path) -> None:
+    captured: list[httpx2.Request] = []
+    app, _ = _app(tmp_path, _capturing_handler(captured), optimize=True)
+    payload = _request_payload(_pytest_output())
+    _run(_post(app, json.dumps(payload).encode()))
+    first = captured[0].content
+    _run(_post(app, first))
+    second = captured[1].content
+    assert second == first
+    first_content = json.loads(first)["messages"][3]["content"]
+    second_content = json.loads(second)["messages"][3]["content"]
+    assert first_content.startswith(MARKER)
+    assert second_content == first_content
+
+
+def test_unrecognized_tool_output_preserves_original_bytes(tmp_path: Path) -> None:
+    captured: list[httpx2.Request] = []
+    app, _ = _app(tmp_path, _capturing_handler(captured), optimize=True)
+    payload = _request_payload("plain prose output\n" * 100 + "exit code: 0\n")
+    raw = json.dumps(payload).encode()
+    _run(_post(app, raw))
+    assert captured[0].content == raw
+
+
+def test_optimization_failure_falls_back_to_original(tmp_path: Path) -> None:
+    captured: list[httpx2.Request] = []
+
+    class BrokenService(AsepService):
+        def filter_tool_output(self, payload: dict[str, Any]) -> dict[str, Any]:
+            raise RuntimeError("store unavailable")
+
+    config = InterceptorConfig(
+        upstream_url="https://upstream.test/v1/chat/completions",
+        workspace=tmp_path,
+        optimize=True,
+    )
+    interceptor = RequestInterceptor(
+        config,
+        transport=httpx2.MockTransport(_capturing_handler(captured)),
+        service=BrokenService(tmp_path),
+    )
+    raw = json.dumps(_request_payload(_pytest_output())).encode()
+    _run(_post(interceptor.app(), raw))
+    assert captured[0].content == raw
+
+
+# -- CLI wiring --------------------------------------------------------------
+def test_cli_intercept_wires_configuration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from asep import cli
+
+    seen: list[InterceptorConfig] = []
+    monkeypatch.setattr("asep.interceptor.run_interceptor", lambda config: seen.append(config))
+    code = cli.main(
+        [
+            "intercept",
+            "--upstream",
+            "https://upstream.test/v1/chat/completions",
+            "--workspace",
+            str(tmp_path),
+            "--port",
+            "0",
+            "--record",
+            str(tmp_path / "records.jsonl"),
+        ]
+    )
+    assert code == 0
+    assert seen[0].port == 0
+    assert seen[0].optimize is False
+    assert seen[0].record_path == tmp_path / "records.jsonl"
+
+
+def test_cli_intercept_rejects_invalid_upstream(tmp_path: Path) -> None:
+    from asep import cli
+
+    assert (
+        cli.main(["intercept", "--upstream", "ftp://upstream.test", "--workspace", str(tmp_path)])
+        == 2
+    )

@@ -11,7 +11,10 @@ requires-python = ">=3.12"
 license = { text = "MIT" }
 authors = [{ name = "ASEP contributors" }]
 dependencies = [
+    "httpx2>=2.18,<3",
     "mcp>=2.0,<3",
+    "starlette>=1.10,<2",
+    "uvicorn>=0.56,<1",
 ]
 
 [project.scripts]

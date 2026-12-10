@@ -66,6 +66,38 @@ Explicit MCP/CLI tools are the supported filtering path for Codex.
 
 Config location (workspace): `.agents/hooks.json`.
 
+## Request interception surface (OpenAI-compatible Chat Completions)
+
+Optional local boundary: `asep intercept --upstream URL` runs in the
+foreground and binds `127.0.0.1` by default. A harness must support pointing
+its base URL at the local server; ASEP never edits global harness
+configuration. Only `/v1/chat/completions` and `/chat/completions` are served;
+other paths are rejected and never forwarded. The interceptor follows no
+redirects, ignores proxy environment variables and forwards only to the one
+configured upstream.
+
+| Capability | State | Evidence |
+|---|---|---|
+| Non-streaming relay (status, headers, body) | fixture-verified | `tests/test_interceptor.py` |
+| Streaming SSE relay (bytes unchanged) | fixture-verified | `tests/test_interceptor.py` |
+| Provider usage observation (JSON and SSE) | fixture-verified; missing usage stays unavailable | `tests/test_interceptor.py` |
+| Upstream error/429 relay, no implicit retry | fixture-verified | `tests/test_interceptor.py` |
+| Client-disconnect cancellation | fixture-verified | `tests/test_interceptor.py` |
+| Credential non-retention | fixture-verified (measurement records contain no header values) | `tests/test_interceptor.py` |
+| Tool-output optimization + exact recovery | fixture-verified; opt-in `--optimize` with an authorized workspace | `tests/test_interceptor.py` |
+| Double-transformation prevention | fixture-verified (shared idempotence marker) | `tests/test_interceptor.py` |
+| Harness endpoint compatibility | documented requirement, not auto-configured | `ARCHITECTURE.md` §7.4 |
+
+Live harness use is `UNKNOWN`: no harness configuration was changed and no
+live model request was made. Provider-reported usage observed at this
+boundary is not verified complete task-level consumption.
+
+Known limitations: only the OpenAI-compatible Chat Completions paths are
+served; the harness must support a custom base URL; duplicate end-to-end
+response headers collapse to one value; byte counts describe the observed
+HTTP payload (after transport decoding), not wire bytes. Requests and
+measurement records never contain credentials or prompt/tool text.
+
 ## Evaluation evidence (AC-14)
 
 | Evidence | State | Notes |

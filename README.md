@@ -35,6 +35,22 @@ arguments):
 uv run asep mcp --workspace .
 ```
 
+Optional request interceptor for OpenAI-compatible Chat Completions (a local
+boundary that forwards only to the configured upstream and never edits
+harness configuration):
+
+```sh
+uv run asep intercept --workspace . --upstream https://api.example.com/v1/chat/completions
+# optimization is opt-in and requires an authorized recovery workspace:
+uv run asep intercept --workspace . --upstream https://api.example.com/v1/chat/completions \
+  --optimize --record .asep/intercept.jsonl
+```
+
+Point the harness base URL at `http://127.0.0.1:8765/v1`. Observation-only is
+the default; only `/v1/chat/completions` and `/chat/completions` are served.
+Measurement records contain counts and provider-reported usage, never
+prompts, tool text or credentials.
+
 Output modes: human-readable text by default, stable JSON envelope with
 `--json`. Recovery exit codes: 0 ok, 2 stale/expired/unavailable,
 3 denied/not-found, 4 store/internal error. Insufficient budget returns

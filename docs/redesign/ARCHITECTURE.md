@@ -18,7 +18,7 @@ Hard constraints: task correctness, context integrity, security and privacy. Sec
 
 Recoverable context reduction means information excluded from a view remains recoverable from an authorized authoritative source or explicitly retained immutable snapshot. It does **not** prove that every future query will retrieve all relevant information. If an original becomes unavailable or access expires, mark recovery unavailable and never present an approximation as the original. Uncertainty, incomplete coverage and unsupported inputs are first-class outcomes.
 
-Non-goals: a new coding harness; custom agent scheduler; mandatory delegation, formal methods, requirement tags, SDLC, repo-wide audits, provider proxy or cloud service; mandatory daemon; external graph/vector databases; public plugin SDK before demonstrated demand. Native tools remain usable, including direct reading and execution. Never replace a native authorization or sandbox decision.
+Non-goals: a new coding harness; custom agent scheduler; mandatory delegation, formal methods, requirement tags, SDLC, repo-wide audits, general-purpose provider proxy or cloud service (the bounded local request interceptor in §7.4 is explicitly not a general proxy); mandatory daemon; external graph/vector databases; public plugin SDK before demonstrated demand. Native tools remain usable, including direct reading and execution. Never replace a native authorization or sandbox decision.
 
 ## 2. Approved architecture
 
@@ -40,6 +40,8 @@ Non-goals: a new coding harness; custom agent scheduler; mandatory delegation, f
 ```
 
 One modular monolith, not five services. Core policies are pure functions operating on typed values; actual parsing, clocks, filesystem access, SQLite, subprocesses and inference are outside the pure core. The application coordinates use cases, transactions, cancellation and error translation. Adapters implement concrete integration ports only when an I/O boundary or alternate implementation genuinely exists. Domain modules do not import harness SDKs, CLI, MCP or storage. No dependency injection framework, generic repository hierarchy or event bus by default. A direct function is preferable to a one-implementation interface without a boundary.
+
+Two interception surfaces are supported. The **tool interceptor** receives authorized tool results before they enter model context and reuses the existing filtering, compilation, admission and recovery mechanisms. The optional **request interceptor** (§7.4) is a local OpenAI-compatible boundary between a compatible harness and its configured upstream; it reuses the same core and does not duplicate it.
 
 Suggested layout (create directories only as needed):
 
@@ -177,6 +179,32 @@ Handoff is scoped evidence transfer, not orchestration. It includes objective, r
 
 Deterministic utilities: symbol lookup, scoped graph traversal, diff, exact ranges, deduplication, output parsing, token estimation, version validation. No generic arbitrary command executor exposed as optimization; no bypassing native command permissions. Optional AI processing must be disabled by default, separately authorized and measured with the same task accounting. Never transmit secrets/source/history to another provider by default. Pure core has no network access.
 
+### 7.4 Interception surfaces and the bounded request interceptor
+
+ASEP supports two interception surfaces:
+
+```text
+Agent / harness
+  -> ASEP interception boundary
+  -> context compiler | tool filter | memory | recovery
+  -> provider / existing gateway
+```
+
+The **tool interceptor** receives authorized tool results before they enter model context. It reuses the existing filtering, compilation, admission and recovery mechanisms; it is not a second implementation of them.
+
+The **request interceptor** is an optional, explicitly configured local API boundary between a compatible harness and an upstream provider or gateway. It is a limited exception to the general proxy exclusion, and it remains none of: a model router, a credential manager, a replacement harness, a provider fallback system, a mandatory daemon, or a general-purpose network proxy.
+
+Request-interceptor rules:
+
+- It binds locally by default (`127.0.0.1`) and requires an explicitly configured upstream endpoint. It forwards only to that endpoint, follows no redirects, ignores ambient proxy environment settings, and serves only the supported protocol paths (initially OpenAI-compatible Chat Completions). Unrelated traffic is not intercepted.
+- It preserves request/response status, streaming behavior, protocol fields and error/cancellation propagation; it performs no implicit retries and does not modify TLS or bypass provider authentication. Credentials are forwarded only as opaque headers and are never logged, persisted or measured.
+- Observation-only is the default. Optimization is explicitly enabled, optional, and applies only to eligible authorized information through the existing pipeline: classify the input; identify protected and unsupported information; estimate potential reduction and overhead; select an existing mechanism; preserve exact recovery where required; verify output integrity; transform or bypass.
+- System/developer instructions, user constraints, message roles and ordering, tool identifiers and schemas, required diagnostics and authoritative constraints are preserved. Arbitrary conversational history is never rewritten.
+- Information requiring recovery is transformed only when the receiving side has an authorized recovery path; the retained original is committed before the reduced view is exposed. When optimization is uncertain, the original authorized request is preserved. Authorization failure remains fail-closed.
+- Both surfaces share the idempotence marker, so enabling them together cannot transform the same information twice.
+- Measurement stays capability-aware (§11.1): exact serialized bytes, estimated tokens, harness-reported tokens and provider-reported usage remain distinct; missing usage is unavailable, never zero; provider-reported usage observed at this boundary is not verified complete task-level consumption.
+- The interceptor is a foreground local process, not a daemon. It never edits global harness configuration; a harness that cannot be pointed at a custom base URL is recorded as a compatibility limitation.
+
 ## 8. Public surface and runtime
 
 Start with CLI `asep context`, `asep recover`, `asep status`, and explicit installation/diagnostic operations (`asep install`, `asep uninstall`, `asep doctor`, optional `asep purge` for own storage). Example invocations below are proposed contracts, not existing commands:
@@ -213,7 +241,7 @@ A higher tier never implies universal coverage of all events or host surfaces. R
 | Claude Code | Hook lifecycle, `PostToolUse` output replacement fields, session/compaction events [R2] | Use Python command hooks or MCP. Return exact native output shape; specific tools/surfaces can ignore replacement. No assumed universal prompt access. |
 | Antigravity | Shell/command lifecycle hooks across App/CLI/IDE, plugin MCP configuration [R3,R4] | Confirm surface-specific schema, config scope and permissions; use Python hooks when supported. Do not claim arbitrary result replacement or model context rewriting from hook existence. |
 | Codex | Lifecycle hooks including compaction, subagent events and request telemetry [R5] | Python hooks and MCP; model-request telemetry is diagnostic, not context mutation. Current docs do not support `updatedMCPToolOutput`/`suppressOutput` in `PostToolUse`; do not abuse blocking/stopping to filter. Use explicit optimized tools until supported transformation is proved. |
-| Other | CLI/MCP where available | No undocumented transcript scraping, prompt proxy or blanket interception. |
+| Other | CLI/MCP where available | No undocumented transcript scraping or blanket interception. The only request-level surface is the explicitly configured local interceptor (§7.4); the harness must support endpoint configuration. |
 
 Candidate capability fields: `invoke_cli`, `mcp_call`, `read_tool_result`, `replace_tool_result`, `observe_session`, `add_context`, `transform_context`, `before_compaction`, `after_compaction`, `observe_delegation`, `usage_telemetry`, `tool_discovery`. These are ASEP internal names, not claimed host API event names. Document unsupported combinations. A transform hook that receives only truncated output cannot promise full recovery. Actual tested response envelope and native fallback are part of the adapter contract.
 
@@ -238,6 +266,8 @@ Failure semantics: `optimization_unavailable` -> native behavior if authorized; 
 For each task family, record task ID, fixture repo revision/tree digest, task prompt/acceptance oracle, harness/model/provider/version, effective settings, permissions, enabled native features and extensions, seed when supported, budget/time limit, cache condition, ASEP version/feature flags, run and attempt IDs. Compare native baseline vs same native configuration plus ASEP; do not disable native optimization to inflate the gain. Split cold/warm cache tests. Randomize or alternate order and isolate worktrees, session and local store across independent trials; for warm tests define how warming occurred and count relevant warming costs. Include interrupted/failed attempts and their cost under the same success policy; do not cherry-pick only completed runs. Repeated tasks may include follow-up/retry within a declared bounded episode. Use deterministic offline fixture tests first, then paired live trials when authorized. Fix oracle, margins, sample size and stopping rule before interpreting results.
 
 Normalize provider usage by documented reporting semantics. For a provider where cached input is a subset of input and reasoning a subset of output, `total = input + output`, with cached and reasoning as separate breakdowns, not added again. For disjoint usage categories add only non-overlapping billed/generated categories as appropriate. Do not assume `total_tokens` uses identical semantics across providers. De-duplicate usage events by provider/request/attempt identifiers; distinguish streaming cumulative snapshots from delta events. Account for primary, all subagents, failed/cancelled attempts with usage, native compaction/title/helper requests attributable to task, and ASEP optional model inference (not deterministic CPU work). Mark unavailable telemetry as missing, not zero. Estimated tokenizer output records actual encoding name, estimate source and coverage; bytes are never actual token count. Report model/provider-specific comparisons rather than pooling unlike tokenizers without justification. Separate monetary costs and cache hit rates. No secrets in benchmark artifacts.
+
+The request-interception surface reports four measurement classes and never merges them: exact serialized byte counts at the boundary, documented bytes/4 token estimates, harness-reported token counts, and provider-reported usage from the upstream response. Request and attempt identities are recorded when the protocol exposes them. Cache and reasoning components follow the provider's version-specific semantics. Missing usage stays unavailable. An interceptor observes only API responses: it cannot establish hidden provider-side consumption, and it never sends duplicate inference requests to calculate savings.
 
 For variant v, primary metric `T_v = sum(all attributable task tokens for all scheduled runs and retries) / count(accepted completed tasks)`; if no accepted tasks, undefined/ineligible, not zero. Also report raw total, scheduled/completed/accepted counts, task success rates, per-task paired distributions, missing-usage coverage, latency (median/tails), CPU/RSS/disk, request/tool/recovery counts, stale/partial/denied results and retries. Keep task mix fixed; report strata, do not hide regressions by averaging disparate workloads. For matched, comparable telemetry, `saving = 1 - T_asep / T_native` with positive baseline. Include uncertainty (e.g. bootstrap paired confidence interval with small-sample limitations), effect size and raw evidence. Do not claim verified end-to-end reduction from incomplete total usage; report measured subset or estimate explicitly.
 
@@ -312,6 +342,31 @@ M0–M7 are implementation targets, not permission to run all expensive benchmar
 | AC-16 | Milestone evidence and explicit complexity/dependency justification; no placeholder features passed | INV-12; 4.7,4.9 |
 
 Tests must assert failure cases, not just happy-path output shape. Property tests: exact bytes/span reconstruction including Unicode, stable deterministic rendering, relation traversal termination, dedup idempotence under same version/scope, stale/ref denial and usage aggregation non-duplication. Integration tests: SQLite transaction/snapshot consistency, interruption recovery, installation conflicts, stdio protocol hygiene, mock host event schemas; isolated temp directories. Add resource bounds tests. Do not bypass native permissions during integration smoke tests. Distinguish `PASS`, `FAIL`, `BLOCKED`, `NOT_RUN` and `EXPERIMENTAL`; evidence includes command, environment, exit code and artifact. No silent skip counted as pass. Empirical metrics unavailable is not a deterministic defect, but does block any verified savings claim and automatic production eligibility for an unproven optimization.
+
+### 14.1 Interceptor acceptance (functional and local efficiency)
+
+Functional acceptance is independent of AC-14:
+
+| ID | Required evidence |
+|---|---|
+| F-I01 | Correct protocol forwarding: fixed authorized upstream; status, end-to-end headers and streaming preserved; no redirects or implicit retries; unrelated paths rejected |
+| F-I02 | Correctness and information integrity: protected roles, fields and tool identity preserved; optimized request independently reverified before sending |
+| F-I03 | Authorized exact recovery: reduced tool output is recoverable byte-exactly from the retained original |
+| F-I04 | Deterministic admission: optimization decisions are deterministic and bounded; no model call is needed to decide |
+| F-I05 | Safe bypass: unknown, malformed, sensitive, small, unsupported or uncertain input passes through unchanged |
+| F-I06 | Credential confidentiality: authorization headers are forwarded opaquely and never logged, persisted or included in measurements |
+| F-I07 | Compatibility with existing adapters: the request surface reuses the existing core and shared idempotence marker; existing harness adapters keep working |
+
+Local efficiency acceptance:
+
+| ID | Required evidence |
+|---|---|
+| L-I01 | Before/after serialized size for each intercepted request |
+| L-I02 | Token estimates with documented methodology and provenance, never presented as actual counts |
+| L-I03 | Transformation overhead included in the net-benefit decision |
+| L-I04 | Avoidance of unnecessary optimization: no transform when savings are not positive or evidence is incomplete |
+
+Empirical task efficiency remains AC-14: total attributable tokens per correctly accepted task, correctness comparison, complete accounting where observable, matched workloads and explicit uncertainty. AC-14 stays EXPERIMENTAL until qualified and does not block a functional interceptor release whose independent acceptance criteria pass.
 
 ## 15. Decisions left to implementation, with defaults
 
